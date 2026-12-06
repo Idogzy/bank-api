@@ -10,6 +10,7 @@ Python 3.10+ is required.
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+pip install -r requirements-dev.txt  # optional: test dependencies
 uvicorn main:app --reload
 ```
 
@@ -21,6 +22,17 @@ The database is selected by the `DATABASE_URL` environment variable:
 
 - If `DATABASE_URL` is absent, the app creates/uses `bank.db` (SQLite), which is convenient for beginners.
 - If `DATABASE_URL` is set, the app connects to PostgreSQL using psycopg 3. `postgres://...`, `postgresql://...`, and common `postgresql+psycopg://...` URLs are normalized automatically.
+
+On a new database, registration creates a pending customer account. Configure an initial administrator through environment variables before starting the service:
+
+```bash
+export BOOTSTRAP_ADMIN_USERNAME=bankadmin
+export BOOTSTRAP_ADMIN_NAME="Bank Administrator"
+export BOOTSTRAP_ADMIN_PIN=7391
+uvicorn main:app --reload
+```
+
+All three values must be set together. The account is created only if that username does not already exist. Use a unique PIN, keep it in a secrets manager or local environment (never source control), and remove the bootstrap variables after initialization. The administrator can then activate registered accounts from `/admin` or the admin API.
 
 For a hosted PostgreSQL database:
 
@@ -36,7 +48,20 @@ uvicorn main:app --host 0.0.0.0 --port "${PORT:-8000}"
 
 For Render, use `uvicorn main:app --host 0.0.0.0 --port $PORT` as the **Start Command**, and add `DATABASE_URL` under **Environment Variables**. Render PostgreSQL, Neon, and Supabase may require SSL parameters in their URL; keep the provider-generated URL unchanged.
 
-Schema initialization runs automatically at application startup. It creates the `users`, `transactions`, `sessions`, `notifications`, and `beneficiaries` tables and indexes, then adds missing profile and 2FA columns to an existing `users` table. Existing local `users.json` data is imported only when the selected database has no users. This startup migration is intentionally small and idempotent; use a dedicated migration tool before making future breaking schema changes.
+Schema initialization runs automatically at application startup. It creates the `users`, `transactions`, `sessions`, `notifications`, `beneficiaries`, and authentication-attempt tables and indexes, then adds missing profile and 2FA columns to an existing `users` table. This startup migration is intentionally small and idempotent; use a dedicated migration tool before making future breaking schema changes.
+
+## Running and testing
+
+Start the API with `uvicorn main:app --reload`. Visit `/app` for the frontend, `/docs` for interactive API documentation, `/health/live` for liveness, and `/health/ready` for database readiness.
+
+Run tests in an isolated temporary SQLite database (the suite never opens `bank.db`):
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+GitHub Actions runs this suite for pushes and pull requests.
 
 ## Deploy on Render
 
@@ -55,19 +80,22 @@ The Blueprint uses `pip install -r requirements.txt` to build and
 ## Storage and security
 
 - `bank.db` is created automatically and is excluded from source control.
-- Existing `users.json` data is imported once on first startup; PINs are hashed during migration.
+- No seeded credentials or account database are distributed with the application.
 - Money is stored as integer kobo to avoid floating-point rounding errors.
-- Withdrawals and transfers use database transactions and conditional debits, preventing negative balances during concurrent requests.
+- Deposits, withdrawals, and transfers update balances and ledger/notification rows in database transactions; conditional debits prevent negative balances during concurrent requests.
 - Login tokens are high-entropy opaque values. Only their SHA-256 digests are stored, and sessions expire after 24 hours.
-- Changing a PIN invalidates all active sessions for that user.
+- Login and PIN guesses are rate limited per username, operation, and client IP.
+- Changing a PIN invalidates all active sessions for that user. Expired and successfully used 2FA codes are consumed.
 
 The deposit endpoint remains a local/demo funding operation. A commercial product must connect it to a regulated payment provider and reconciliation process.
 
 ### Deployment limitations
 
 - Render web-service filesystems are ephemeral. Use the linked PostgreSQL database; the SQLite fallback (`bank.db`) is suitable for local development only and can be lost on a redeploy.
-- On an empty database, startup imports the fictional accounts in `users.json`, including the demo admin account. Remove or replace that file and create real administrative access before a production launch.
-- The built-in deposit and two-factor flows are demonstrations, not regulated payments or production MFA. No live PostgreSQL credentials are included here, so a real database connection cannot be validated locally.
+- Existing records in a previously deployed database are retained. The demo `users.json` seed file has been removed; old local databases are not automatically imported.
+- The built-in deposit and two-factor flows are demonstrations, not regulated payments or production MFA. The demo OTP is returned to the authenticated client, and rate limiting is not a substitute for an edge WAF, distributed abuse detection, or monitoring.
+- Session tokens are bearer credentials stored by the frontend in `localStorage`; use HTTPS and consider secure, HttpOnly cookie sessions for a production deployment.
+- The schema initializer is not a replacement for production migrations, and the ledger is not a double-entry accounting system with idempotency/reconciliation.
 
 ## Endpoints
 
@@ -105,11 +133,9 @@ The deposit endpoint remains a local/demo funding operation. A commercial produc
 | GET | `/admin/metrics` | admin | Account and transaction metrics |
 | POST | `/admin/accounts/{username}/status` | admin | Activate or suspend an account |
 
-## Sample accounts
+## Two-factor demo
 
-The legacy seed file contains fictional development accounts. Do not use them in production. An admin must activate newly registered accounts before login.
-
-The optional two-factor feature is deliberately development-safe: it returns a short-lived OTP in the API response so the demo can be exercised without an SMS/email provider. It is not production MFA; use a standards-based authenticator or regulated identity provider before deploying.
+The optional two-factor feature deliberately returns a short-lived OTP in the authenticated API response so the demo can be exercised without an SMS/email provider. After enabling 2FA, use **Generate demo login code** in Settings before signing out; each code can be used once. This is not production MFA; use a standards-based authenticator or regulated identity provider before deploying.
 
 ## Commercial production roadmap
 
@@ -118,4 +144,4 @@ The optional two-factor feature is deliberately development-safe: it returns a s
 3. Add KYC/AML workflows, MFA, rate limiting, fraud monitoring, device/session management, and notifications.
 4. Replace demo deposits with licensed payment/banking integrations.
 5. Add customer, operations, compliance, and support applications with role-based permissions.
-6. Add automated API, security, concurrency, integration, CI/CD, monitoring, and incident-response coverage.
+6. Expand API, security, concurrency, integration, CI/CD, monitoring, and incident-response coverage.
