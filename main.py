@@ -220,7 +220,16 @@ def configured_database_url() -> str:
     return value
 
 
+def require_database_url_on_vercel() -> None:
+    if os.getenv("VERCEL") == "1" and not configured_database_url():
+        raise RuntimeError(
+            "Vercel deployments require DATABASE_URL to use PostgreSQL; "
+            "SQLite is only supported for local development and tests."
+        )
+
+
 def connect() -> Database:
+    require_database_url_on_vercel()
     database_url = configured_database_url()
     if database_url:
         if psycopg is None:
@@ -272,6 +281,7 @@ def verify_pin(pin: str, stored_hash: str) -> bool:
 
 
 def initialize_database() -> None:
+    require_database_url_on_vercel()
     try:
         with closing(connect()) as db:
             with db.transaction():

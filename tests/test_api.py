@@ -179,6 +179,23 @@ def test_transaction_rolls_back_when_commit_fails():
         db.close()
 
 
+def test_vercel_requires_database_url_instead_of_falling_back_to_sqlite(
+    monkeypatch, tmp_path
+):
+    database_file = tmp_path / "vercel.sqlite"
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(bank, "DATABASE_URL", "")
+    monkeypatch.setattr(bank, "DB_FILE", database_file)
+
+    with pytest.raises(RuntimeError, match="Vercel deployments require DATABASE_URL"):
+        bank.connect()
+    with pytest.raises(RuntimeError, match="Vercel deployments require DATABASE_URL"):
+        bank.initialize_database()
+
+    assert not database_file.exists()
+
+
 def test_profile_rendering_uses_safe_text_nodes(client):
     source = (Path(bank.BASE_DIR) / "frontend" / "app.js").read_text()
 

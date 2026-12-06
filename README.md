@@ -77,6 +77,12 @@ This repository includes a `render.yaml` Blueprint that creates a Python web ser
 The Blueprint uses `pip install -r requirements.txt` to build and
 `uvicorn main:app --host 0.0.0.0 --port $PORT` to start. To configure services manually instead, create a Render PostgreSQL database, create a Python web service with those same commands, and link its connection string to the service's `DATABASE_URL` environment variable.
 
+## Deploy on Vercel
+
+Vercel uses its native Python runtime to serve the FastAPI application exported as `main:app`. The repository pins Python 3.12 and configures that entrypoint. In the Vercel project settings, use the FastAPI framework preset (or automatic detection) and remove any legacy `@vercel/python` builder or runtime override. SQLite remains available for local development and tests, but Vercel startup fails with a clear error unless `DATABASE_URL` is configured.
+
+Before deploying, create a PostgreSQL database with a provider such as Neon or Supabase, then add its provider-generated connection string as `DATABASE_URL` in the Vercel project's **Settings > Environment Variables**. Configure it for every environment that will receive deployments (Production, Preview, and Development as applicable), then redeploy. Keep the connection string secret and use PostgreSQL; Vercel's serverless filesystem is not persistent database storage.
+
 ## Storage and security
 
 - `bank.db` is created automatically and is excluded from source control.
