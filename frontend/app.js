@@ -1,6 +1,14 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => document.querySelectorAll(selector);
-let token = localStorage.getItem("mario_token");
+let token = sessionStorage.getItem("mario_token");
+if (!token) {
+  const legacyToken = localStorage.getItem("mario_token");
+  if (legacyToken) {
+    token = legacyToken;
+    sessionStorage.setItem("mario_token", token);
+  }
+}
+localStorage.removeItem("mario_token");
 let currentUser = null;
 let hiddenBalance = false;
 let transactionPage = 1;
@@ -35,7 +43,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith("/login")) {
       token = null;
-      localStorage.removeItem("mario_token");
+      sessionStorage.removeItem("mario_token");
       showAuth();
     }
     throw Error(data.detail || "Something went wrong");
@@ -256,10 +264,15 @@ $("#login-form").onsubmit = async (event) => {
   try {
     const data = await api("/login", {method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(event.target)))});
     token = data.token;
-    localStorage.setItem("mario_token", token);
+    sessionStorage.setItem("mario_token", token);
+    event.target.reset();
     toast("Welcome back");
     await loadUser();
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    event.target.elements.pin.value = "";
+    event.target.elements.otp.value = "";
+    toast(error.message, true);
+  }
 };
 
 $("#register-form").onsubmit = async (event) => {
@@ -311,7 +324,7 @@ $("#pin-form").onsubmit = async (event) => {
   try {
     await api("/change-pin", {method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(event.target)))});
     toast("PIN updated. Please sign in again.");
-    token = null; localStorage.removeItem("mario_token"); showAuth();
+    token = null; sessionStorage.removeItem("mario_token"); showAuth();
   } catch (error) { toast(error.message, true); }
 };
 
@@ -327,22 +340,23 @@ $("#enable-2fa").onclick = async () => {
   try {
     const data = await api("/2fa/enable", {method: "POST"});
     $("#two-factor-confirm").classList.remove("hidden");
-    $("#two-factor-code").value = data.demo_code;
-    toast(`Demo code: ${data.demo_code}`);
+    $("#two-factor-code").value = "";
+    toast(data.message);
   } catch (error) { toast(error.message, true); }
 };
 
 $("#generate-2fa-code").onclick = async () => {
   try {
     const data = await api("/2fa/enable", {method: "POST"});
-    toast(`Demo login code: ${data.demo_code}`);
+    toast(data.message);
   } catch (error) { toast(error.message, true); }
 };
 
 $("#confirm-2fa").onclick = async () => {
   try {
     await api("/2fa/confirm", {method: "POST", body: JSON.stringify({code: $("#two-factor-code").value})});
-    $("#two-factor-confirm").classList.add("hidden"); toast("Demo 2FA enabled"); await loadTwoFactor();
+    $("#two-factor-code").value = "";
+    $("#two-factor-confirm").classList.add("hidden"); toast("Email 2FA enabled"); await loadTwoFactor();
   } catch (error) { toast(error.message, true); }
 };
 
@@ -387,7 +401,7 @@ $("#date").textContent = new Intl.DateTimeFormat("en-US", {
 }).format(new Date());
 $("#logout").onclick = async () => {
   try { await api("/logout", {method: "POST"}); } catch {}
-  token = null; localStorage.removeItem("mario_token"); showAuth(); toast("You have been signed out");
+  token = null; sessionStorage.removeItem("mario_token"); showAuth(); toast("You have been signed out");
 };
 
 if (token) loadUser(); else showAuth();

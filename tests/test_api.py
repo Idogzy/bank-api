@@ -42,6 +42,29 @@ def test_pin_hashing_and_registration_login_and_expiry(client):
     assert client.get("/me", headers=headers).status_code == 401
 
 
+def test_invalid_authentication_and_logout_revoke_session(client):
+    create_user("alice")
+
+    assert client.get("/me", headers={"Authorization": "Basic invalid"}).status_code == 401
+    assert client.get(
+        "/me", headers={"Authorization": "Bearer not-a-session"}
+    ).status_code == 401
+    assert client.post(
+        "/login", json={"username": "alice", "pin": "9999"}
+    ).status_code == 401
+
+    headers = login(client)
+    token = headers["Authorization"].removeprefix("Bearer ")
+    with closing(bank.connect()) as db:
+        session = db.execute(
+            "SELECT token_hash FROM sessions WHERE username = 'alice'"
+        ).fetchone()
+        assert session["token_hash"] != token
+
+    assert client.post("/logout", headers=headers).status_code == 200
+    assert client.get("/me", headers=headers).status_code == 401
+
+
 def test_login_rate_limit(client):
     create_user("alice")
     for _ in range(bank.AUTH_FAILURE_LIMIT):
@@ -163,6 +186,9 @@ def test_profile_rendering_uses_safe_text_nodes(client):
     assert ".outerHTML" not in source
     assert "insertAdjacentHTML" not in source
     assert "node.textContent = text" in source
+    assert "sessionStorage.setItem" in source
+    assert "sessionStorage.removeItem" in source
+    assert "localStorage.setItem" not in source
     assert client.get("/app").status_code == 200
 
 
@@ -339,11 +365,24 @@ def test_validation_profile_and_transaction_filters(client):
     assert profile["address"] == "<b>home</b>"
 
 
-def test_two_factor_challenges_expire_and_are_single_use(client):
+def test_two_factor_challenges_expire_and_are_single_use(client, otp_mailbox):
     create_user("alice")
     headers = login(client)
+    assert client.patch(
+        "/me", headers=headers, json={"email": "alice@example.test"}
+    ).status_code == 200
 
-    expired = client.post("/2fa/enable", headers=headers).json()["demo_code"]
+    response = client.post("/2fa/enable", headers=headers)
+    assert response.status_code == 200
+    expired = otp_mailbox[-1][1]
+    assert "demo_code" not in response.json()
+    assert expired not in response.text
+    with closing(bank.connect()) as db:
+        challenge = db.execute(
+            "SELECT two_factor_code_hash FROM users WHERE username = 'alice'"
+        ).fetchone()["two_factor_code_hash"]
+    assert challenge != expired
+    assert bank.verify_otp(expired, challenge)
     with closing(bank.connect()) as db:
         db.execute(
             "UPDATE users SET two_factor_code_expires = ? WHERE username = 'alice'",
@@ -353,7 +392,9 @@ def test_two_factor_challenges_expire_and_are_single_use(client):
         "/2fa/confirm", headers=headers, json={"code": expired}
     ).status_code == 400
 
-    enrollment_code = client.post("/2fa/enable", headers=headers).json()["demo_code"]
+    enrollment_response = client.post("/2fa/enable", headers=headers)
+    enrollment_code = otp_mailbox[-1][1]
+    assert enrollment_code not in enrollment_response.text
     assert client.post(
         "/2fa/confirm", headers=headers, json={"code": enrollment_code}
     ).json()["enabled"] is True
@@ -364,7 +405,10 @@ def test_two_factor_challenges_expire_and_are_single_use(client):
         "/login", json={"username": "alice", "pin": "1234", "otp": enrollment_code}
     ).status_code == 401
 
-    login_code = client.post("/2fa/enable", headers=headers).json()["demo_code"]
+    response = client.post("/2fa/enable", headers=headers)
+    login_code = otp_mailbox[-1][1]
+    assert "demo_code" not in response.json()
+    assert login_code not in response.text
     assert client.post(
         "/login", json={"username": "alice", "pin": "1234", "otp": login_code}
     ).status_code == 200
@@ -373,14 +417,134 @@ def test_two_factor_challenges_expire_and_are_single_use(client):
     ).status_code == 401
 
 
-def test_two_factor_challenge_cannot_be_consumed_by_two_concurrent_logins(client):
+def test_two_factor_wrong_attempts_invalidate_challenge(client, otp_mailbox):
     create_user("alice")
     headers = login(client)
-    enrollment_code = client.post("/2fa/enable", headers=headers).json()["demo_code"]
+    client.patch("/me", headers=headers, json={"email": "alice@example.test"})
+    enrollment_response = client.post("/2fa/enable", headers=headers)
+    code = otp_mailbox[-1][1]
+
+    assert enrollment_response.status_code == 200
+    assert code not in enrollment_response.text
+    for attempt in range(bank.OTP_MAX_ATTEMPTS):
+        wrong_code = "000000" if code != "000000" else "000001"
+        response = client.post(
+            "/2fa/confirm", headers=headers, json={"code": wrong_code}
+        )
+        assert response.status_code == 400
+        if attempt == bank.OTP_MAX_ATTEMPTS - 1:
+            with closing(bank.connect()) as db:
+                challenge = db.execute(
+                    """SELECT two_factor_code_hash, two_factor_code_expires
+                       FROM users WHERE username = 'alice'"""
+                ).fetchone()
+                assert challenge["two_factor_code_hash"] is None
+                assert challenge["two_factor_code_expires"] is None
+
+    assert client.post(
+        "/2fa/confirm", headers=headers, json={"code": code}
+    ).status_code == 429
+    assert client.get("/2fa/status", headers=headers).json()["enabled"] is False
+
+
+def test_two_factor_login_wrong_attempts_and_missing_code(client, otp_mailbox):
+    create_user("alice")
+    headers = login(client)
+    client.patch("/me", headers=headers, json={"email": "alice@example.test"})
+    client.post("/2fa/enable", headers=headers)
+    enrollment_code = otp_mailbox[-1][1]
     assert client.post(
         "/2fa/confirm", headers=headers, json={"code": enrollment_code}
     ).status_code == 200
-    login_code = client.post("/2fa/enable", headers=headers).json()["demo_code"]
+
+    assert client.post("/login", json={"username": "alice", "pin": "1234"}).status_code == 401
+    login_code = otp_mailbox[-1][1]
+    with closing(bank.connect()) as db:
+        db.execute(
+            "DELETE FROM auth_attempts WHERE username = 'alice' AND operation = 'login'"
+        )
+    for _ in range(bank.OTP_MAX_ATTEMPTS):
+        wrong_code = "000000" if login_code != "000000" else "000001"
+        assert client.post(
+            "/login",
+            json={"username": "alice", "pin": "1234", "otp": wrong_code},
+        ).status_code == 401
+
+    with closing(bank.connect()) as db:
+        challenge = db.execute(
+            "SELECT two_factor_code_hash FROM users WHERE username = 'alice'"
+        ).fetchone()["two_factor_code_hash"]
+        assert challenge is None
+    assert client.post(
+        "/login", json={"username": "alice", "pin": "1234", "otp": login_code}
+    ).status_code == 429
+
+
+def test_login_requests_an_email_code_after_password_verification(client, otp_mailbox):
+    create_user("alice")
+    headers = login(client)
+    client.patch("/me", headers=headers, json={"email": "alice@example.test"})
+    client.post("/2fa/enable", headers=headers)
+    enrollment_code = otp_mailbox[-1][1]
+    assert client.post(
+        "/2fa/confirm", headers=headers, json={"code": enrollment_code}
+    ).status_code == 200
+    assert client.patch(
+        "/me", headers=headers, json={"email": "attacker@example.test"}
+    ).status_code == 400
+    assert client.post("/logout", headers=headers).status_code == 200
+
+    response = client.post("/login", json={"username": "alice", "pin": "1234"})
+
+    assert response.status_code == 401
+    assert "sent to your account email" in response.json()["detail"]
+    assert "otp" not in response.json()
+    login_code = otp_mailbox[-1][1]
+    assert login_code not in response.text
+    authenticated = client.post(
+        "/login",
+        json={"username": "alice", "pin": "1234", "otp": login_code},
+    )
+    assert authenticated.status_code == 200
+    assert "token" in authenticated.json()
+
+
+def test_two_factor_requires_email_and_delivery_failure_clears_challenge(client, monkeypatch):
+    create_user("alice")
+    headers = login(client)
+    assert client.post("/2fa/enable", headers=headers).status_code == 400
+    client.patch("/me", headers=headers, json={"email": "alice@example.test"})
+
+    def fail_delivery(recipient, code):
+        raise RuntimeError("private SMTP configuration detail")
+
+    monkeypatch.setattr(bank, "send_otp_email", fail_delivery)
+    response = client.post("/2fa/enable", headers=headers)
+
+    assert response.status_code == 503
+    assert "private SMTP" not in response.text
+    with closing(bank.connect()) as db:
+        challenge = db.execute(
+            "SELECT two_factor_code_hash FROM users WHERE username = 'alice'"
+        ).fetchone()["two_factor_code_hash"]
+        assert challenge is None
+
+
+def test_two_factor_challenge_cannot_be_consumed_by_two_concurrent_logins(
+    client, otp_mailbox
+):
+    create_user("alice")
+    headers = login(client)
+    client.patch("/me", headers=headers, json={"email": "alice@example.test"})
+    client.post("/2fa/enable", headers=headers)
+    enrollment_code = otp_mailbox[-1][1]
+    assert client.post(
+        "/2fa/confirm", headers=headers, json={"code": enrollment_code}
+    ).status_code == 200
+    issue_response = client.post("/2fa/enable", headers=headers)
+    login_code = otp_mailbox[-1][1]
+    assert "demo_code" not in issue_response.json()
+    assert login_code not in issue_response.text
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         responses = list(executor.map(
@@ -454,7 +618,9 @@ def test_export_rejects_invalid_filters(client):
     ).status_code == 422
 
 
-def test_postgres_startup_transactions_and_concurrent_balance_safety(postgres_client):
+def test_postgres_startup_transactions_and_concurrent_balance_safety(
+    postgres_client, otp_mailbox
+):
     username = f"pg{uuid4().hex[:16]}"
     account_suffix = uuid4().int % 1_000_000_000
     with closing(bank.connect()) as db:
@@ -522,3 +688,17 @@ def test_postgres_startup_transactions_and_concurrent_balance_safety(postgres_cl
     assert [response.status_code for response in transfers] == [200, 200]
     assert postgres_client.get("/balance", headers=headers).json()["balance"] == 2.0
     assert postgres_client.get("/balance", headers=peer_headers).json()["balance"] == 100.0
+
+    assert postgres_client.patch(
+        "/me", headers=headers, json={"email": "postgres@example.test"}
+    ).status_code == 200
+    postgres_client.post("/2fa/enable", headers=headers)
+    enrollment_code = otp_mailbox[-1][1]
+    for _ in range(2):
+        wrong_code = "000000" if enrollment_code != "000000" else "000001"
+        assert postgres_client.post(
+            "/2fa/confirm", headers=headers, json={"code": wrong_code}
+        ).status_code == 400
+    assert postgres_client.post(
+        "/2fa/confirm", headers=headers, json={"code": enrollment_code}
+    ).status_code == 200

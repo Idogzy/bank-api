@@ -7,10 +7,13 @@ import csv
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
+import ssl
 from contextlib import asynccontextmanager, closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +27,9 @@ DB_FILE = BASE_DIR / "bank.db"
 SESSION_TTL_SECONDS = 60 * 60 * 24
 AUTH_FAILURE_LIMIT = 5
 AUTH_LOCK_SECONDS = 15 * 60
+OTP_TTL_SECONDS = 10 * 60
+OTP_MAX_ATTEMPTS = 5
+OTP_HASH_ITERATIONS = 200_000
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 try:
@@ -417,6 +423,8 @@ def _initialize_database(db: Database) -> None:
             "two_factor_enabled": "BOOLEAN NOT NULL DEFAULT FALSE",
             "two_factor_code_hash": "TEXT",
             "two_factor_code_expires": "TEXT",
+            "two_factor_code_purpose": "TEXT",
+            "two_factor_code_attempts": "INTEGER NOT NULL DEFAULT 0",
         }
         if db.postgres
         else
@@ -427,6 +435,8 @@ def _initialize_database(db: Database) -> None:
             "two_factor_enabled": "INTEGER NOT NULL DEFAULT 0",
             "two_factor_code_hash": "TEXT",
             "two_factor_code_expires": "TEXT",
+            "two_factor_code_purpose": "TEXT",
+            "two_factor_code_attempts": "INTEGER NOT NULL DEFAULT 0",
         }
     )
     for name, definition in column_definitions.items():
@@ -619,8 +629,131 @@ def add_notification(db: Database, username: str, title: str, message: str) -> N
     )
 
 
-def generate_demo_code() -> str:
+def generate_otp() -> str:
     return "".join(str(secrets.randbelow(10)) for _ in range(6))
+
+
+def hash_otp(code: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", code.encode(), salt, OTP_HASH_ITERATIONS
+    )
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_otp(code: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored_hash.split(":", 1)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", code.encode(), bytes.fromhex(salt_hex), OTP_HASH_ITERATIONS
+        )
+        return hmac.compare_digest(digest.hex(), digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def send_otp_email(recipient: str, code: str) -> None:
+    host = os.getenv("SMTP_HOST", "").strip()
+    if not host:
+        raise RuntimeError("OTP email delivery is not configured")
+
+    port = int(os.getenv("SMTP_PORT", "587"))
+    username = os.getenv("SMTP_USERNAME", "")
+    password = os.getenv("SMTP_PASSWORD", "")
+    sender = os.getenv("SMTP_FROM", username or "")
+    if not sender or bool(username) != bool(password):
+        raise RuntimeError("OTP email delivery configuration is incomplete")
+
+    message = EmailMessage()
+    message["Subject"] = "Mario Bank security code"
+    message["From"] = sender
+    message["To"] = recipient
+    message.set_content(
+        f"Your Mario Bank security code is {code}. "
+        f"It expires in {OTP_TTL_SECONDS // 60} minutes and can only be used once."
+    )
+
+    with smtplib.SMTP(host, port, timeout=10) as smtp:
+        smtp.starttls(context=ssl.create_default_context())
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(message)
+
+
+def issue_otp_challenge(user: Any, request: Request, purpose: str) -> None:
+    recipient = user["email"].strip()
+    if not recipient:
+        raise HTTPException(
+            status_code=400, detail="Add an email address before using 2FA"
+        )
+
+    client_key = request_client_key(request)
+    code = generate_otp()
+    code_hash = hash_otp(code)
+    with closing(connect()) as db:
+        reserve_auth_attempt(db, user["username"], "2fa_issue", client_key)
+        db.execute(
+            """UPDATE users SET two_factor_code_hash = ?,
+                      two_factor_code_expires = ?, two_factor_code_purpose = ?,
+                      two_factor_code_attempts = 0
+               WHERE username = ?""",
+            (
+                code_hash,
+                (datetime.now(timezone.utc) + timedelta(seconds=OTP_TTL_SECONDS)).isoformat(),
+                purpose,
+                user["username"],
+            ),
+        )
+    try:
+        send_otp_email(recipient, code)
+    except (RuntimeError, ValueError, OSError, smtplib.SMTPException) as exc:
+        with closing(connect()) as db:
+            db.execute(
+                """UPDATE users SET two_factor_code_hash = NULL,
+                          two_factor_code_expires = NULL,
+                          two_factor_code_purpose = NULL,
+                          two_factor_code_attempts = 0
+                   WHERE username = ? AND two_factor_code_hash = ?""",
+                (user["username"], code_hash),
+            )
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is unavailable. Check SMTP configuration and try again.",
+        ) from exc
+
+
+def register_invalid_otp(
+    db: Database, username: str, code_hash: str, purpose: str
+) -> None:
+    with db.transaction():
+        db.execute(
+            """UPDATE users
+               SET two_factor_code_hash =
+                     CASE WHEN two_factor_code_attempts + 1 >= ? THEN NULL
+                          ELSE two_factor_code_hash END,
+                   two_factor_code_expires =
+                     CASE WHEN two_factor_code_attempts + 1 >= ? THEN NULL
+                          ELSE two_factor_code_expires END,
+                   two_factor_code_purpose =
+                     CASE WHEN two_factor_code_attempts + 1 >= ? THEN NULL
+                          ELSE two_factor_code_purpose END,
+                   two_factor_code_attempts =
+                     CASE WHEN two_factor_code_attempts + 1 >= ? THEN 0
+                          ELSE two_factor_code_attempts + 1 END
+               WHERE username = ? AND two_factor_code_hash = ?
+                 AND two_factor_code_purpose = ?
+                 AND two_factor_code_expires > ?""",
+            (
+                OTP_MAX_ATTEMPTS,
+                OTP_MAX_ATTEMPTS,
+                OTP_MAX_ATTEMPTS,
+                OTP_MAX_ATTEMPTS,
+                username,
+                code_hash,
+                purpose,
+                now(),
+            ),
+        )
 
 
 def get_current_user(authorization: str | None = Header(default=None)) -> Any:
@@ -689,25 +822,49 @@ def login(body: LoginRequest, request: Request):
         if user["account_status"] != "active":
             clear_failed_attempts(db, attempt_username, "login", client_key)
             raise HTTPException(status_code=403, detail="Your account has been suspended. Please contact customer care")
-        code_hash = None
+        challenge_hash = None
         if user["two_factor_enabled"]:
-            if not body.otp or not user["two_factor_code_hash"] or not user["two_factor_code_expires"]:
-                raise HTTPException(status_code=401, detail="Two-factor code required")
-            code_hash = hashlib.sha256(body.otp.encode()).hexdigest()
-            if user["two_factor_code_expires"] <= now() or not hmac.compare_digest(
-                user["two_factor_code_hash"], code_hash
+            if not body.otp:
+                issue_otp_challenge(user, request, "login")
+                raise HTTPException(
+                    status_code=401,
+                    detail="A two-factor code was sent to your account email.",
+                )
+            stored_hash = user["two_factor_code_hash"]
+            if (
+                not stored_hash
+                or user["two_factor_code_purpose"] != "login"
+                or not user["two_factor_code_expires"]
             ):
                 raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
+            if user["two_factor_code_expires"] <= now():
+                db.execute(
+                    """UPDATE users SET two_factor_code_hash = NULL,
+                              two_factor_code_expires = NULL,
+                              two_factor_code_purpose = NULL,
+                              two_factor_code_attempts = 0
+                       WHERE username = ? AND two_factor_code_hash = ?
+                         AND two_factor_code_expires <= ?""",
+                    (user["username"], stored_hash, now()),
+                )
+                raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
+            if not verify_otp(body.otp, stored_hash):
+                register_invalid_otp(db, user["username"], stored_hash, "login")
+                raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
+            challenge_hash = stored_hash
         token = secrets.token_urlsafe(32)
         try:
             with db.transaction():
-                if code_hash:
+                if challenge_hash:
                     consumed = db.execute(
                         """UPDATE users SET two_factor_code_hash = NULL,
-                                  two_factor_code_expires = NULL
+                                  two_factor_code_expires = NULL,
+                                  two_factor_code_purpose = NULL,
+                                  two_factor_code_attempts = 0
                            WHERE username = ? AND two_factor_code_hash = ?
+                             AND two_factor_code_purpose = 'login'
                              AND two_factor_code_expires > ?""",
-                        (user["username"], code_hash, now()),
+                        (user["username"], challenge_hash, now()),
                     )
                     if consumed.rowcount != 1:
                         raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
@@ -764,6 +921,15 @@ def update_profile(body: ProfileUpdateRequest, user: Any = Depends(get_current_u
     updates = body.model_dump(exclude_none=True)
     if not updates:
         return profile(user)
+    if (
+        user["two_factor_enabled"]
+        and "email" in updates
+        and updates["email"] != user["email"]
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Disable two-factor authentication before changing your email address.",
+        )
     with closing(connect()) as db:
         assignments = ", ".join(f"{key} = ?" for key in updates)
         db.execute(
@@ -1122,24 +1288,18 @@ def update_beneficiary(
 
 @app.get("/2fa/status")
 def two_factor_status(user: Any = Depends(get_current_user)):
-    return {"enabled": bool(user["two_factor_enabled"]), "method": "demo_otp"}
+    return {"enabled": bool(user["two_factor_enabled"]), "method": "email_otp"}
 
 
 @app.post("/2fa/enable")
-def enable_two_factor(user: Any = Depends(get_current_user)):
-    code = generate_demo_code()
-    with closing(connect()) as db:
-        db.execute(
-            """UPDATE users SET two_factor_code_hash = ?, two_factor_code_expires = ?
-               WHERE username = ?""",
-            (hashlib.sha256(code.encode()).hexdigest(),
-             datetime.fromtimestamp(datetime.now().timestamp() + 600, timezone.utc).isoformat(),
-             user["username"]),
-        )
+def enable_two_factor(request: Request, user: Any = Depends(get_current_user)):
+    issue_otp_challenge(
+        user, request, "login" if user["two_factor_enabled"] else "enrollment"
+    )
     return {
         "enabled": bool(user["two_factor_enabled"]),
-        "demo_code": code,
-        "message": "Demo 2FA code generated. In production, deliver OTP through a trusted authenticator or provider.",
+        "delivery": "email",
+        "message": "A one-time security code was sent to your account email address.",
     }
 
 
@@ -1149,26 +1309,49 @@ def confirm_two_factor(body: TwoFactorCodeRequest, request: Request, user: Any =
     with closing(connect()) as db:
         reserve_auth_attempt(db, user["username"], "2fa_confirm", client_key)
         record = db.execute(
-            "SELECT two_factor_code_hash, two_factor_code_expires FROM users WHERE username = ?",
+            """SELECT two_factor_code_hash, two_factor_code_expires,
+                      two_factor_code_purpose
+               FROM users WHERE username = ?""",
             (user["username"],),
         ).fetchone()
-        if (not record["two_factor_code_hash"] or not record["two_factor_code_expires"]
-                or record["two_factor_code_expires"] <= now()
-                or not hmac.compare_digest(record["two_factor_code_hash"], hashlib.sha256(body.code.encode()).hexdigest())):
-            raise HTTPException(status_code=400, detail="Invalid or expired demo code")
+        if (
+            not record["two_factor_code_hash"]
+            or record["two_factor_code_purpose"] != "enrollment"
+            or not record["two_factor_code_expires"]
+        ):
+            raise HTTPException(status_code=400, detail="Invalid or expired one-time code")
+        if record["two_factor_code_expires"] <= now():
+            db.execute(
+                """UPDATE users SET two_factor_code_hash = NULL,
+                          two_factor_code_expires = NULL,
+                          two_factor_code_purpose = NULL,
+                          two_factor_code_attempts = 0
+                   WHERE username = ? AND two_factor_code_hash = ?
+                     AND two_factor_code_expires <= ?""",
+                (user["username"], record["two_factor_code_hash"], now()),
+            )
+            raise HTTPException(status_code=400, detail="Invalid or expired one-time code")
+        if not verify_otp(body.code, record["two_factor_code_hash"]):
+            register_invalid_otp(
+                db, user["username"], record["two_factor_code_hash"], "enrollment"
+            )
+            raise HTTPException(status_code=400, detail="Invalid or expired one-time code")
         with db.transaction():
             result = db.execute(
                 """UPDATE users SET two_factor_enabled = ?,
                           two_factor_code_hash = NULL,
-                          two_factor_code_expires = NULL
+                          two_factor_code_expires = NULL,
+                          two_factor_code_purpose = NULL,
+                          two_factor_code_attempts = 0
                    WHERE username = ? AND two_factor_code_hash = ?
+                     AND two_factor_code_purpose = 'enrollment'
                      AND two_factor_code_expires > ?""",
                 (True, user["username"], record["two_factor_code_hash"], now()),
             )
             if result.rowcount != 1:
-                raise HTTPException(status_code=400, detail="Invalid or expired demo code")
+                raise HTTPException(status_code=400, detail="Invalid or expired one-time code")
             clear_failed_attempts(db, user["username"], "2fa_confirm", client_key)
-    return {"enabled": True, "message": "Demo two-factor authentication enabled"}
+    return {"enabled": True, "message": "Email two-factor authentication enabled"}
 
 
 @app.post("/2fa/disable")
@@ -1178,7 +1361,9 @@ def disable_two_factor(body: PinOnlyRequest, request: Request, user: Any = Depen
         db.execute(
             """UPDATE users SET two_factor_enabled = ?,
                       two_factor_code_hash = NULL,
-                      two_factor_code_expires = NULL WHERE username = ?""",
+                      two_factor_code_expires = NULL,
+                      two_factor_code_purpose = NULL,
+                      two_factor_code_attempts = 0 WHERE username = ?""",
             (False, user["username"]),
         )
     return {"enabled": False, "message": "Two-factor authentication disabled"}

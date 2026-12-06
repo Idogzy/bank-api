@@ -33,6 +33,15 @@ def postgres_client(monkeypatch):
         yield test_client
 
 
+@pytest.fixture
+def otp_mailbox(monkeypatch):
+    messages = []
+    monkeypatch.setattr(
+        bank, "send_otp_email", lambda recipient, code: messages.append((recipient, code))
+    )
+    return messages
+
+
 def create_user(
     username: str,
     pin: str = "1234",
