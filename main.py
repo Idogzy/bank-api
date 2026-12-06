@@ -5,23 +5,31 @@ import hmac
 import io
 import csv
 import os
+import re
 import secrets
+import smtplib
 import sqlite3
-from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+import ssl
+from contextlib import asynccontextmanager, closing, contextmanager
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 BASE_DIR = Path(__file__).parent
 DB_FILE = BASE_DIR / "bank.db"
-LEGACY_FILE = BASE_DIR / "users.json"
 SESSION_TTL_SECONDS = 60 * 60 * 24
+AUTH_FAILURE_LIMIT = 5
+AUTH_LOCK_SECONDS = 15 * 60
+OTP_TTL_SECONDS = 10 * 60
+OTP_MAX_ATTEMPTS = 5
+OTP_HASH_ITERATIONS = 200_000
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 try:
@@ -34,17 +42,24 @@ except ImportError:  # psycopg is only needed when DATABASE_URL is configured.
     POSTGRES_INTEGRITY_ERRORS = ()
 INTEGRITY_ERRORS = (sqlite3.IntegrityError,) + POSTGRES_INTEGRITY_ERRORS
 
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    initialize_database()
+    yield
+
+
 app = FastAPI(
     title="Mario Bank API",
     version="2.0.0",
     description="A secure foundation for customer accounts and money movement.",
+    lifespan=lifespan,
 )
 
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=3, max_length=50)
-    pin: str = Field(min_length=4, max_length=4)
-    otp: str | None = Field(default=None, max_length=6)
+    pin: str = Field(pattern=r"^\d{4}$")
+    otp: str | None = Field(default=None, pattern=r"^\d{6}$")
 
 
 class RegisterRequest(BaseModel):
@@ -66,7 +81,7 @@ class AmountRequest(BaseModel):
 
 
 class WithdrawRequest(AmountRequest):
-    pin: str = Field(min_length=4, max_length=4)
+    pin: str = Field(pattern=r"^\d{4}$")
 
 
 class TransferRequest(WithdrawRequest):
@@ -74,9 +89,9 @@ class TransferRequest(WithdrawRequest):
 
 
 class ChangePinRequest(BaseModel):
-    current_pin: str = Field(min_length=4, max_length=4)
-    new_pin: str = Field(min_length=4, max_length=4)
-    confirm_pin: str = Field(min_length=4, max_length=4)
+    current_pin: str = Field(pattern=r"^\d{4}$")
+    new_pin: str = Field(pattern=r"^\d{4}$")
+    confirm_pin: str = Field(pattern=r"^\d{4}$")
 
 
 class StatusRequest(BaseModel):
@@ -99,22 +114,50 @@ class ProfileUpdateRequest(BaseModel):
             raise ValueError("Please enter a full name with at least 3 letters per name")
         return " ".join(words)
 
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        value = value.strip()
+        if value and ("@" not in value or value.startswith("@") or value.endswith("@")
+                      or any(character.isspace() for character in value)
+                      or "." not in value.rsplit("@", 1)[-1]):
+            raise ValueError("Please enter a valid email address")
+        return value
+
 
 class BeneficiaryRequest(BaseModel):
     account_number: str = Field(pattern=r"^7\d{9}$")
     nickname: str = Field(min_length=1, max_length=80)
 
+    @field_validator("nickname")
+    @classmethod
+    def validate_nickname(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Nickname cannot be empty")
+        return value
+
 
 class BeneficiaryUpdateRequest(BaseModel):
     nickname: str = Field(min_length=1, max_length=80)
 
+    @field_validator("nickname")
+    @classmethod
+    def validate_nickname(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Nickname cannot be empty")
+        return value
+
 
 class TwoFactorCodeRequest(BaseModel):
-    code: str = Field(min_length=6, max_length=6)
+    code: str = Field(pattern=r"^\d{6}$")
 
 
 class PinOnlyRequest(BaseModel):
-    pin: str = Field(min_length=4, max_length=4)
+    pin: str = Field(pattern=r"^\d{4}$")
 
 
 class Database:
@@ -150,11 +193,10 @@ class Database:
         self.execute("BEGIN IMMEDIATE")
         try:
             yield self
+            self.commit()
         except BaseException:
             self.rollback()
             raise
-        else:
-            self.commit()
 
     def commit(self) -> None:
         self.connection.commit()
@@ -285,6 +327,14 @@ def _initialize_database(db: Database) -> None:
                 created_at TEXT NOT NULL,
                 UNIQUE(username, account_number)
             );
+            CREATE TABLE IF NOT EXISTS auth_attempts (
+                username TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                client_key TEXT NOT NULL,
+                failed_attempts INTEGER NOT NULL DEFAULT 0,
+                locked_until TEXT,
+                PRIMARY KEY (username, operation, client_key)
+            );
             CREATE INDEX IF NOT EXISTS idx_transactions_user_date
                 ON transactions(username, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
@@ -334,6 +384,14 @@ def _initialize_database(db: Database) -> None:
                 created_at TEXT NOT NULL,
                 UNIQUE(username, account_number)
             );
+            CREATE TABLE IF NOT EXISTS auth_attempts (
+                username TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                client_key TEXT NOT NULL,
+                failed_attempts INTEGER NOT NULL DEFAULT 0,
+                locked_until TEXT,
+                PRIMARY KEY (username, operation, client_key)
+            );
             CREATE INDEX IF NOT EXISTS idx_transactions_user_date
                 ON transactions(username, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);
@@ -365,6 +423,8 @@ def _initialize_database(db: Database) -> None:
             "two_factor_enabled": "BOOLEAN NOT NULL DEFAULT FALSE",
             "two_factor_code_hash": "TEXT",
             "two_factor_code_expires": "TEXT",
+            "two_factor_code_purpose": "TEXT",
+            "two_factor_code_attempts": "INTEGER NOT NULL DEFAULT 0",
         }
         if db.postgres
         else
@@ -375,6 +435,8 @@ def _initialize_database(db: Database) -> None:
             "two_factor_enabled": "INTEGER NOT NULL DEFAULT 0",
             "two_factor_code_hash": "TEXT",
             "two_factor_code_expires": "TEXT",
+            "two_factor_code_purpose": "TEXT",
+            "two_factor_code_attempts": "INTEGER NOT NULL DEFAULT 0",
         }
     )
     for name, definition in column_definitions.items():
@@ -385,51 +447,38 @@ def _initialize_database(db: Database) -> None:
                 )
             else:
                 db.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
-    migrate_legacy_users(db)
+    bootstrap_admin(db)
 
 
-def migrate_legacy_users(db: Database) -> None:
-    if not LEGACY_FILE.exists() or db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+def bootstrap_admin(db: Database) -> None:
+    username = os.getenv("BOOTSTRAP_ADMIN_USERNAME", "").strip()
+    name = os.getenv("BOOTSTRAP_ADMIN_NAME", "").strip()
+    pin = os.getenv("BOOTSTRAP_ADMIN_PIN", "")
+    if not any((username, name, pin)):
         return
-    import json
-
-    with LEGACY_FILE.open(encoding="utf-8") as file:
-        legacy_users = json.load(file)
-    now = datetime.now(timezone.utc).isoformat()
-    for user in legacy_users.values():
-        db.execute(
-            """
-            INSERT INTO users
-              (username, name, account_num, pin_hash, role, account_status, balance_cents, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user["username"],
-                user["name"],
-                user["account_num"],
-                hash_pin(user["pin"]),
-                user.get("status", "user"),
-                user.get("account_status", "pending"),
-                round(float(user.get("balance", 0)) * 100),
-                now,
-            ),
+    if not username or not name or not pin:
+        raise RuntimeError(
+            "Set BOOTSTRAP_ADMIN_USERNAME, BOOTSTRAP_ADMIN_NAME, and "
+            "BOOTSTRAP_ADMIN_PIN together."
         )
-        for transaction in user.get("transactions", []):
-            db.execute(
-                """
-                INSERT INTO transactions
-                  (username, transaction_type, amount_cents, description, reference, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user["username"],
-                    transaction["type"],
-                    round(float(transaction["amount"]) * 100),
-                    transaction.get("description", ""),
-                    secrets.token_urlsafe(18),
-                    transaction.get("date", now),
-                ),
-            )
+    if not 3 <= len(username) <= 50 or not all(
+        character.isalnum() or character == "_" for character in username
+    ):
+        raise RuntimeError("BOOTSTRAP_ADMIN_USERNAME must be 3-50 letters, numbers, or underscores.")
+    if not pin.isdigit() or len(pin) != 4:
+        raise RuntimeError("BOOTSTRAP_ADMIN_PIN must be exactly four digits.")
+    if len(name.split()) < 2:
+        raise RuntimeError("BOOTSTRAP_ADMIN_NAME must contain a first and last name.")
+    if db.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+        return
+    db.execute(
+        """
+        INSERT INTO users
+          (username, name, account_num, pin_hash, role, account_status, created_at)
+        VALUES (?, ?, ?, ?, 'admin', 'active', ?)
+        """,
+        (username, name, generate_account_number(db), hash_pin(pin), now()),
+    )
 
 
 def now() -> str:
@@ -438,6 +487,98 @@ def now() -> str:
 
 def token_digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def request_client_key(request: Request) -> str:
+    client_host = request.client.host if request.client else "unknown"
+    return hashlib.sha256(client_host.encode()).hexdigest()
+
+
+def reserve_auth_attempt(
+    db: Database, username: str, operation: str, client_key: str
+) -> None:
+    current_time = now()
+    lock_until = (
+        datetime.now(timezone.utc) + timedelta(seconds=AUTH_LOCK_SECONDS)
+    ).isoformat()
+    locked = False
+    with db.transaction():
+        db.execute(
+            """INSERT INTO auth_attempts
+                 (username, operation, client_key, failed_attempts, locked_until)
+               VALUES (?, ?, ?, 0, NULL)
+               ON CONFLICT (username, operation, client_key) DO NOTHING""",
+            (username, operation, client_key),
+        )
+        query = """SELECT failed_attempts, locked_until FROM auth_attempts
+                   WHERE username = ? AND operation = ? AND client_key = ?"""
+        if db.postgres:
+            query += " FOR UPDATE"
+        attempt = db.execute(query, (username, operation, client_key)).fetchone()
+        if attempt["locked_until"] and attempt["locked_until"] > current_time:
+            locked = True
+        else:
+            failed_attempts = attempt["failed_attempts"]
+            if attempt["locked_until"]:
+                failed_attempts = 0
+            if failed_attempts >= AUTH_FAILURE_LIMIT:
+                db.execute(
+                    """UPDATE auth_attempts SET locked_until = ?
+                       WHERE username = ? AND operation = ? AND client_key = ?""",
+                    (lock_until, username, operation, client_key),
+                )
+                locked = True
+            else:
+                db.execute(
+                    """UPDATE auth_attempts
+                       SET failed_attempts = ?, locked_until = NULL
+                       WHERE username = ? AND operation = ? AND client_key = ?""",
+                    (failed_attempts + 1, username, operation, client_key),
+                )
+    if locked:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed attempts. Please try again later.",
+        )
+
+
+def clear_failed_attempts(
+    db: Database, username: str, operation: str, client_key: str
+) -> None:
+    db.execute(
+        "DELETE FROM auth_attempts WHERE username = ? AND operation = ? AND client_key = ?",
+        (username, operation, client_key),
+    )
+
+
+def verify_pin_or_raise(
+    user: Any, pin: str, operation: str, request: Request
+) -> None:
+    key = request_client_key(request)
+    with closing(connect()) as db:
+        reserve_auth_attempt(db, user["username"], operation, key)
+        if not verify_pin(pin, user["pin_hash"]):
+            raise HTTPException(status_code=401, detail="Incorrect pin")
+        clear_failed_attempts(db, user["username"], operation, key)
+
+
+def validated_date_range(date_from: str, date_to: str) -> tuple[str, str]:
+    if any(
+        value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
+        for value in (date_from, date_to)
+    ):
+        raise HTTPException(status_code=400, detail="Dates must use YYYY-MM-DD format")
+    try:
+        parsed_from = date.fromisoformat(date_from) if date_from else None
+        parsed_to = date.fromisoformat(date_to) if date_to else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Dates must use YYYY-MM-DD format") from exc
+    if parsed_from and parsed_to and parsed_from > parsed_to:
+        raise HTTPException(status_code=400, detail="Start date must not be after end date")
+    return (
+        parsed_from.isoformat() if parsed_from else "",
+        parsed_to.isoformat() if parsed_to else "",
+    )
 
 
 def generate_account_number(db: Database) -> str:
@@ -488,8 +629,131 @@ def add_notification(db: Database, username: str, title: str, message: str) -> N
     )
 
 
-def generate_demo_code() -> str:
+def generate_otp() -> str:
     return "".join(str(secrets.randbelow(10)) for _ in range(6))
+
+
+def hash_otp(code: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", code.encode(), salt, OTP_HASH_ITERATIONS
+    )
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_otp(code: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored_hash.split(":", 1)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", code.encode(), bytes.fromhex(salt_hex), OTP_HASH_ITERATIONS
+        )
+        return hmac.compare_digest(digest.hex(), digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def send_otp_email(recipient: str, code: str) -> None:
+    host = os.getenv("SMTP_HOST", "").strip()
+    if not host:
+        raise RuntimeError("OTP email delivery is not configured")
+
+    port = int(os.getenv("SMTP_PORT", "587"))
+    username = os.getenv("SMTP_USERNAME", "")
+    password = os.getenv("SMTP_PASSWORD", "")
+    sender = os.getenv("SMTP_FROM", username or "")
+    if not sender or bool(username) != bool(password):
+        raise RuntimeError("OTP email delivery configuration is incomplete")
+
+    message = EmailMessage()
+    message["Subject"] = "Mario Bank security code"
+    message["From"] = sender
+    message["To"] = recipient
+    message.set_content(
+        f"Your Mario Bank security code is {code}. "
+        f"It expires in {OTP_TTL_SECONDS // 60} minutes and can only be used once."
+    )
+
+    with smtplib.SMTP(host, port, timeout=10) as smtp:
+        smtp.starttls(context=ssl.create_default_context())
+        if username:
+            smtp.login(username, password)
+        smtp.send_message(message)
+
+
+def issue_otp_challenge(user: Any, request: Request, purpose: str) -> None:
+    recipient = user["email"].strip()
+    if not recipient:
+        raise HTTPException(
+            status_code=400, detail="Add an email address before using 2FA"
+        )
+
+    client_key = request_client_key(request)
+    code = generate_otp()
+    code_hash = hash_otp(code)
+    with closing(connect()) as db:
+        reserve_auth_attempt(db, user["username"], "2fa_issue", client_key)
+        db.execute(
+            """UPDATE users SET two_factor_code_hash = ?,
+                      two_factor_code_expires = ?, two_factor_code_purpose = ?,
+                      two_factor_code_attempts = 0
+               WHERE username = ?""",
+            (
+                code_hash,
+                (datetime.now(timezone.utc) + timedelta(seconds=OTP_TTL_SECONDS)).isoformat(),
+                purpose,
+                user["username"],
+            ),
+        )
+    try:
+        send_otp_email(recipient, code)
+    except (RuntimeError, ValueError, OSError, smtplib.SMTPException) as exc:
+        with closing(connect()) as db:
+            db.execute(
+                """UPDATE users SET two_factor_code_hash = NULL,
+                          two_factor_code_expires = NULL,
+                          two_factor_code_purpose = NULL,
+                          two_factor_code_attempts = 0
+                   WHERE username = ? AND two_factor_code_hash = ?""",
+                (user["username"], code_hash),
+            )
+        raise HTTPException(
+            status_code=503,
+            detail="Email delivery is unavailable. Check SMTP configuration and try again.",
+        ) from exc
+
+
+def register_invalid_otp(
+    db: Database, username: str, code_hash: str, purpose: str
+) -> None:
+    with db.transaction():
+        db.execute(
+            """UPDATE users
+               SET two_factor_code_hash =
+                     CASE WHEN two_factor_code_attempts + 1 >= ? THEN NULL
+                          ELSE two_factor_code_hash END,
+                   two_factor_code_expires =
+                     CASE WHEN two_factor_code_attempts + 1 >= ? THEN NULL
+                          ELSE two_factor_code_expires END,
+                   two_factor_code_purpose =
+                     CASE WHEN two_factor_code_attempts + 1 >= ? THEN NULL
+                          ELSE two_factor_code_purpose END,
+                   two_factor_code_attempts =
+                     CASE WHEN two_factor_code_attempts + 1 >= ? THEN 0
+                          ELSE two_factor_code_attempts + 1 END
+               WHERE username = ? AND two_factor_code_hash = ?
+                 AND two_factor_code_purpose = ?
+                 AND two_factor_code_expires > ?""",
+            (
+                OTP_MAX_ATTEMPTS,
+                OTP_MAX_ATTEMPTS,
+                OTP_MAX_ATTEMPTS,
+                OTP_MAX_ATTEMPTS,
+                username,
+                code_hash,
+                purpose,
+                now(),
+            ),
+        )
 
 
 def get_current_user(authorization: str | None = Header(default=None)) -> Any:
@@ -515,7 +779,6 @@ def require_admin(user: Any) -> None:
         raise HTTPException(status_code=403, detail="Admin access only")
 
 
-initialize_database()
 app.mount("/assets", StaticFiles(directory=BASE_DIR / "frontend"), name="assets")
 
 
@@ -545,33 +808,78 @@ def home():
 
 
 @app.post("/login")
-def login(body: LoginRequest):
+def login(body: LoginRequest, request: Request):
+    client_key = request_client_key(request)
+    attempt_username = body.username.casefold()
     with closing(connect()) as db:
+        reserve_auth_attempt(db, attempt_username, "login", client_key)
         user = db.execute("SELECT * FROM users WHERE username = ?", (body.username,)).fetchone()
         if user is None or not verify_pin(body.pin, user["pin_hash"]):
             raise HTTPException(status_code=401, detail="Incorrect username or pin")
         if user["account_status"] == "pending":
+            clear_failed_attempts(db, attempt_username, "login", client_key)
             raise HTTPException(status_code=403, detail="Your account is still pending, wait for activation")
         if user["account_status"] != "active":
+            clear_failed_attempts(db, attempt_username, "login", client_key)
             raise HTTPException(status_code=403, detail="Your account has been suspended. Please contact customer care")
+        challenge_hash = None
         if user["two_factor_enabled"]:
-            if (not body.otp or len(body.otp) != 6 or not user["two_factor_code_hash"]
-                    or not user["two_factor_code_expires"]):
-                raise HTTPException(status_code=401, detail="Two-factor code required")
-            if user["two_factor_code_expires"] <= now() or not hmac.compare_digest(
-                user["two_factor_code_hash"], hashlib.sha256(body.otp.encode()).hexdigest()
+            if not body.otp:
+                issue_otp_challenge(user, request, "login")
+                raise HTTPException(
+                    status_code=401,
+                    detail="A two-factor code was sent to your account email.",
+                )
+            stored_hash = user["two_factor_code_hash"]
+            if (
+                not stored_hash
+                or user["two_factor_code_purpose"] != "login"
+                or not user["two_factor_code_expires"]
             ):
                 raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
+            if user["two_factor_code_expires"] <= now():
+                db.execute(
+                    """UPDATE users SET two_factor_code_hash = NULL,
+                              two_factor_code_expires = NULL,
+                              two_factor_code_purpose = NULL,
+                              two_factor_code_attempts = 0
+                       WHERE username = ? AND two_factor_code_hash = ?
+                         AND two_factor_code_expires <= ?""",
+                    (user["username"], stored_hash, now()),
+                )
+                raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
+            if not verify_otp(body.otp, stored_hash):
+                register_invalid_otp(db, user["username"], stored_hash, "login")
+                raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
+            challenge_hash = stored_hash
         token = secrets.token_urlsafe(32)
-        db.execute(
-            "INSERT INTO sessions (token_hash, username, expires_at, created_at) VALUES (?, ?, ?, ?)",
-            (
-                token_digest(token),
-                user["username"],
-                datetime.fromtimestamp(datetime.now().timestamp() + SESSION_TTL_SECONDS, timezone.utc).isoformat(),
-                now(),
-            ),
-        )
+        try:
+            with db.transaction():
+                if challenge_hash:
+                    consumed = db.execute(
+                        """UPDATE users SET two_factor_code_hash = NULL,
+                                  two_factor_code_expires = NULL,
+                                  two_factor_code_purpose = NULL,
+                                  two_factor_code_attempts = 0
+                           WHERE username = ? AND two_factor_code_hash = ?
+                             AND two_factor_code_purpose = 'login'
+                             AND two_factor_code_expires > ?""",
+                        (user["username"], challenge_hash, now()),
+                    )
+                    if consumed.rowcount != 1:
+                        raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
+                db.execute(
+                    "INSERT INTO sessions (token_hash, username, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                    (
+                        token_digest(token),
+                        user["username"],
+                        (datetime.now(timezone.utc) + timedelta(seconds=SESSION_TTL_SECONDS)).isoformat(),
+                        now(),
+                    ),
+                )
+                clear_failed_attempts(db, attempt_username, "login", client_key)
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Unable to create session") from exc
     return {"token": token, "user": profile(user), "expires_in": SESSION_TTL_SECONDS}
 
 
@@ -581,14 +889,17 @@ def register(body: RegisterRequest):
         if db.execute("SELECT 1 FROM users WHERE username = ?", (body.username,)).fetchone():
             raise HTTPException(status_code=409, detail="Username already exists. Try another")
         pin = "".join(str(secrets.randbelow(10)) for _ in range(4))
-        db.execute(
-            """
-            INSERT INTO users
-              (username, name, account_num, pin_hash, account_status, created_at)
-            VALUES (?, ?, ?, ?, 'pending', ?)
-            """,
-            (body.username, body.name, generate_account_number(db), hash_pin(pin), now()),
-        )
+        try:
+            db.execute(
+                """
+                INSERT INTO users
+                  (username, name, account_num, pin_hash, account_status, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+                """,
+                (body.username, body.name, generate_account_number(db), hash_pin(pin), now()),
+            )
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Username or account number already exists") from exc
         account_num = db.execute(
             "SELECT account_num FROM users WHERE username = ?", (body.username,)
         ).fetchone()["account_num"]
@@ -610,6 +921,15 @@ def update_profile(body: ProfileUpdateRequest, user: Any = Depends(get_current_u
     updates = body.model_dump(exclude_none=True)
     if not updates:
         return profile(user)
+    if (
+        user["two_factor_enabled"]
+        and "email" in updates
+        and updates["email"] != user["email"]
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Disable two-factor authentication before changing your email address.",
+        )
     with closing(connect()) as db:
         assignments = ", ".join(f"{key} = ?" for key in updates)
         db.execute(
@@ -634,74 +954,99 @@ def balance(user: Any = Depends(get_current_user)):
 def deposit(body: AmountRequest, user: Any = Depends(get_current_user)):
     amount_cents = money_to_cents(body.amount)
     with closing(connect()) as db:
-        with db.transaction():
-            db.execute(
-                "UPDATE users SET balance_cents = balance_cents + ? WHERE username = ?",
-                (amount_cents, user["username"]),
-            )
-            add_transaction(db, user["username"], "deposit", amount_cents, body.description)
-            add_notification(db, user["username"], "Deposit received", f"{cents_to_money(amount_cents):,.2f} was added to your account.")
-            balance_cents = db.execute(
-                "SELECT balance_cents FROM users WHERE username = ?", (user["username"],)
-            ).fetchone()["balance_cents"]
+        try:
+            with db.transaction():
+                result = db.execute(
+                    "UPDATE users SET balance_cents = balance_cents + ? WHERE username = ?",
+                    (amount_cents, user["username"]),
+                )
+                if result.rowcount != 1:
+                    raise HTTPException(status_code=404, detail="Account not found")
+                add_transaction(db, user["username"], "deposit", amount_cents, body.description)
+                add_notification(db, user["username"], "Deposit received", f"{cents_to_money(amount_cents):,.2f} was added to your account.")
+                balance_cents = db.execute(
+                    "SELECT balance_cents FROM users WHERE username = ?", (user["username"],)
+                ).fetchone()["balance_cents"]
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Unable to record deposit") from exc
     return {"message": "Money deposited successfully", "balance": cents_to_money(balance_cents)}
 
 
 @app.post("/withdraw")
-def withdraw(body: WithdrawRequest, user: Any = Depends(get_current_user)):
+def withdraw(body: WithdrawRequest, request: Request, user: Any = Depends(get_current_user)):
     amount_cents = money_to_cents(body.amount)
-    if not verify_pin(body.pin, user["pin_hash"]):
-        raise HTTPException(status_code=401, detail="Incorrect pin")
+    verify_pin_or_raise(user, body.pin, "pin", request)
     with closing(connect()) as db:
-        with db.transaction():
-            result = db.execute(
-                "UPDATE users SET balance_cents = balance_cents - ? WHERE username = ? AND balance_cents >= ?",
-                (amount_cents, user["username"], amount_cents),
-            )
-            if result.rowcount != 1:
-                raise HTTPException(status_code=400, detail="Insufficient balance")
-            add_transaction(db, user["username"], "withdrawal", amount_cents, body.description)
-            add_notification(db, user["username"], "Withdrawal completed", f"{cents_to_money(amount_cents):,.2f} was withdrawn from your account.")
-            balance_cents = db.execute(
-                "SELECT balance_cents FROM users WHERE username = ?", (user["username"],)
-            ).fetchone()["balance_cents"]
+        try:
+            with db.transaction():
+                result = db.execute(
+                    "UPDATE users SET balance_cents = balance_cents - ? WHERE username = ? AND balance_cents >= ?",
+                    (amount_cents, user["username"], amount_cents),
+                )
+                if result.rowcount != 1:
+                    raise HTTPException(status_code=400, detail="Insufficient balance")
+                add_transaction(db, user["username"], "withdrawal", amount_cents, body.description)
+                add_notification(db, user["username"], "Withdrawal completed", f"{cents_to_money(amount_cents):,.2f} was withdrawn from your account.")
+                balance_cents = db.execute(
+                    "SELECT balance_cents FROM users WHERE username = ?", (user["username"],)
+                ).fetchone()["balance_cents"]
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Unable to record withdrawal") from exc
     return {"message": "Transaction successful", "balance": cents_to_money(balance_cents)}
 
 
 @app.post("/transfer")
-def transfer(body: TransferRequest, user: Any = Depends(get_current_user)):
+def transfer(body: TransferRequest, request: Request, user: Any = Depends(get_current_user)):
     amount_cents = money_to_cents(body.amount)
     if body.account_number == user["account_num"]:
         raise HTTPException(status_code=400, detail="Cannot transfer to self")
-    if not verify_pin(body.pin, user["pin_hash"]):
-        raise HTTPException(status_code=401, detail="Incorrect pin")
+    verify_pin_or_raise(user, body.pin, "pin", request)
     with closing(connect()) as db:
-        with db.transaction():
-            recipient = db.execute(
-                "SELECT * FROM users WHERE account_num = ? AND account_status = 'active'",
-                (body.account_number,),
-            ).fetchone()
-            if recipient is None:
-                raise HTTPException(status_code=404, detail="Invalid account. User does not exist")
-            result = db.execute(
-                "UPDATE users SET balance_cents = balance_cents - ? WHERE username = ? AND balance_cents >= ?",
-                (amount_cents, user["username"], amount_cents),
-            )
-            if result.rowcount != 1:
-                raise HTTPException(status_code=400, detail="Insufficient balance")
-            db.execute(
-                "UPDATE users SET balance_cents = balance_cents + ? WHERE username = ?",
-                (amount_cents, recipient["username"]),
-            )
-            add_transaction(db, user["username"], "transfer", amount_cents, body.description)
-            add_transaction(
-                db, recipient["username"], "deposit", amount_cents, f"Transfer from {user['username']}"
-            )
-            add_notification(db, user["username"], "Transfer sent", f"{cents_to_money(amount_cents):,.2f} was sent to {recipient['account_num']}.")
-            add_notification(db, recipient["username"], "Transfer received", f"{cents_to_money(amount_cents):,.2f} was received from {user['account_num']}.")
-            balance_cents = db.execute(
-                "SELECT balance_cents FROM users WHERE username = ?", (user["username"],)
-            ).fetchone()["balance_cents"]
+        try:
+            with db.transaction():
+                recipient = db.execute(
+                    "SELECT * FROM users WHERE account_num = ? AND account_status = 'active'",
+                    (body.account_number,),
+                ).fetchone()
+                if recipient is None:
+                    raise HTTPException(status_code=404, detail="Invalid account. User does not exist")
+                if db.postgres:
+                    locked_users = db.execute(
+                        """SELECT username, account_num, account_status FROM users
+                           WHERE username IN (?, ?) ORDER BY username FOR UPDATE""",
+                        (user["username"], recipient["username"]),
+                    ).fetchall()
+                    recipient = next(
+                        (
+                            account for account in locked_users
+                            if account["account_num"] == body.account_number
+                            and account["account_status"] == "active"
+                        ),
+                        None,
+                    )
+                    if recipient is None:
+                        raise HTTPException(status_code=404, detail="Invalid account. User does not exist")
+                result = db.execute(
+                    "UPDATE users SET balance_cents = balance_cents - ? WHERE username = ? AND balance_cents >= ?",
+                    (amount_cents, user["username"], amount_cents),
+                )
+                if result.rowcount != 1:
+                    raise HTTPException(status_code=400, detail="Insufficient balance")
+                db.execute(
+                    "UPDATE users SET balance_cents = balance_cents + ? WHERE username = ?",
+                    (amount_cents, recipient["username"]),
+                )
+                add_transaction(db, user["username"], "transfer", amount_cents, body.description)
+                add_transaction(
+                    db, recipient["username"], "deposit", amount_cents, f"Transfer from {user['username']}"
+                )
+                add_notification(db, user["username"], "Transfer sent", f"{cents_to_money(amount_cents):,.2f} was sent to {recipient['account_num']}.")
+                add_notification(db, recipient["username"], "Transfer received", f"{cents_to_money(amount_cents):,.2f} was received from {user['account_num']}.")
+                balance_cents = db.execute(
+                    "SELECT balance_cents FROM users WHERE username = ?", (user["username"],)
+                ).fetchone()["balance_cents"]
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Unable to record transfer") from exc
     return {"message": "Transaction successful", "balance": cents_to_money(balance_cents)}
 
 
@@ -718,22 +1063,21 @@ def transaction_payload(row: Any) -> dict[str, Any]:
 
 @app.get("/transactions")
 def transactions(
-    search: str = "",
-    transaction_type: str = "",
-    type: str = "",
-    date_from: str = "",
-    date_to: str = "",
-    start_date: str = "",
-    end_date: str = "",
-    page: int = 1,
-    page_size: int = 20,
+    search: str = Query(default="", max_length=200),
+    transaction_type: str = Query(default="", pattern=r"^(|deposit|withdrawal|transfer)$"),
+    type: str = Query(default="", pattern=r"^(|deposit|withdrawal|transfer)$"),
+    date_from: str = Query(default="", max_length=10),
+    date_to: str = Query(default="", max_length=10),
+    start_date: str = Query(default="", max_length=10),
+    end_date: str = Query(default="", max_length=10),
+    page: int = Query(default=1, ge=1, le=1_000_000),
+    page_size: int = Query(default=20, ge=1, le=100),
     user: Any = Depends(get_current_user),
 ):
     transaction_type = transaction_type or type
     date_from = date_from or start_date
     date_to = date_to or end_date
-    page = max(page, 1)
-    page_size = min(max(page_size, 1), 10000)
+    date_from, date_to = validated_date_range(date_from, date_to)
     conditions = ["username = ?"]
     params: list[Any] = [user["username"]]
     if search:
@@ -779,18 +1123,19 @@ def csv_response(rows: list[dict[str, Any]], filename: str) -> StreamingResponse
 
 @app.get("/transactions/export")
 def export_transactions(
-    search: str = "",
-    transaction_type: str = "",
-    type: str = "",
-    date_from: str = "",
-    date_to: str = "",
-    start_date: str = "",
-    end_date: str = "",
+    search: str = Query(default="", max_length=200),
+    transaction_type: str = Query(default="", pattern=r"^(|deposit|withdrawal|transfer)$"),
+    type: str = Query(default="", pattern=r"^(|deposit|withdrawal|transfer)$"),
+    date_from: str = Query(default="", max_length=10),
+    date_to: str = Query(default="", max_length=10),
+    start_date: str = Query(default="", max_length=10),
+    end_date: str = Query(default="", max_length=10),
     user: Any = Depends(get_current_user),
 ):
     result = transactions(
         search=search, transaction_type=transaction_type or type,
         date_from=date_from or start_date, date_to=date_to or end_date,
+        type="", start_date="", end_date="",
         page=1, page_size=10000, user=user,
     )
     return csv_response(
@@ -804,14 +1149,15 @@ def export_transactions(
 @app.get("/statement")
 @app.get("/statements")
 def account_statement(
-    date_from: str = "",
-    date_to: str = "",
-    start_date: str = "",
-    end_date: str = "",
+    date_from: str = Query(default="", max_length=10),
+    date_to: str = Query(default="", max_length=10),
+    start_date: str = Query(default="", max_length=10),
+    end_date: str = Query(default="", max_length=10),
     user: Any = Depends(get_current_user),
 ):
     result = transactions(
         date_from=date_from or start_date, date_to=date_to or end_date,
+        search="", transaction_type="", type="", start_date="", end_date="",
         page=1, page_size=10000, user=user,
     )
     return csv_response(
@@ -942,63 +1288,90 @@ def update_beneficiary(
 
 @app.get("/2fa/status")
 def two_factor_status(user: Any = Depends(get_current_user)):
-    return {"enabled": bool(user["two_factor_enabled"]), "method": "demo_otp"}
+    return {"enabled": bool(user["two_factor_enabled"]), "method": "email_otp"}
 
 
 @app.post("/2fa/enable")
-def enable_two_factor(user: Any = Depends(get_current_user)):
-    code = generate_demo_code()
-    with closing(connect()) as db:
-        db.execute(
-            """UPDATE users SET two_factor_code_hash = ?, two_factor_code_expires = ?
-               WHERE username = ?""",
-            (hashlib.sha256(code.encode()).hexdigest(),
-             datetime.fromtimestamp(datetime.now().timestamp() + 600, timezone.utc).isoformat(),
-             user["username"]),
-        )
+def enable_two_factor(request: Request, user: Any = Depends(get_current_user)):
+    issue_otp_challenge(
+        user, request, "login" if user["two_factor_enabled"] else "enrollment"
+    )
     return {
-        "enabled": False,
-        "demo_code": code,
-        "message": "Demo 2FA code generated. In production, deliver OTP through a trusted authenticator or provider.",
+        "enabled": bool(user["two_factor_enabled"]),
+        "delivery": "email",
+        "message": "A one-time security code was sent to your account email address.",
     }
 
 
 @app.post("/2fa/confirm")
-def confirm_two_factor(body: TwoFactorCodeRequest, user: Any = Depends(get_current_user)):
+def confirm_two_factor(body: TwoFactorCodeRequest, request: Request, user: Any = Depends(get_current_user)):
+    client_key = request_client_key(request)
     with closing(connect()) as db:
+        reserve_auth_attempt(db, user["username"], "2fa_confirm", client_key)
         record = db.execute(
-            "SELECT two_factor_code_hash, two_factor_code_expires FROM users WHERE username = ?",
+            """SELECT two_factor_code_hash, two_factor_code_expires,
+                      two_factor_code_purpose
+               FROM users WHERE username = ?""",
             (user["username"],),
         ).fetchone()
-        if (not record["two_factor_code_hash"] or not record["two_factor_code_expires"]
-                or record["two_factor_code_expires"] <= now()
-                or not hmac.compare_digest(record["two_factor_code_hash"], hashlib.sha256(body.code.encode()).hexdigest())):
-            raise HTTPException(status_code=400, detail="Invalid or expired demo code")
-        db.execute(
-            "UPDATE users SET two_factor_enabled = ? WHERE username = ?",
-            (True, user["username"]),
-        )
-    return {"enabled": True, "message": "Demo two-factor authentication enabled"}
+        if (
+            not record["two_factor_code_hash"]
+            or record["two_factor_code_purpose"] != "enrollment"
+            or not record["two_factor_code_expires"]
+        ):
+            raise HTTPException(status_code=400, detail="Invalid or expired one-time code")
+        if record["two_factor_code_expires"] <= now():
+            db.execute(
+                """UPDATE users SET two_factor_code_hash = NULL,
+                          two_factor_code_expires = NULL,
+                          two_factor_code_purpose = NULL,
+                          two_factor_code_attempts = 0
+                   WHERE username = ? AND two_factor_code_hash = ?
+                     AND two_factor_code_expires <= ?""",
+                (user["username"], record["two_factor_code_hash"], now()),
+            )
+            raise HTTPException(status_code=400, detail="Invalid or expired one-time code")
+        if not verify_otp(body.code, record["two_factor_code_hash"]):
+            register_invalid_otp(
+                db, user["username"], record["two_factor_code_hash"], "enrollment"
+            )
+            raise HTTPException(status_code=400, detail="Invalid or expired one-time code")
+        with db.transaction():
+            result = db.execute(
+                """UPDATE users SET two_factor_enabled = ?,
+                          two_factor_code_hash = NULL,
+                          two_factor_code_expires = NULL,
+                          two_factor_code_purpose = NULL,
+                          two_factor_code_attempts = 0
+                   WHERE username = ? AND two_factor_code_hash = ?
+                     AND two_factor_code_purpose = 'enrollment'
+                     AND two_factor_code_expires > ?""",
+                (True, user["username"], record["two_factor_code_hash"], now()),
+            )
+            if result.rowcount != 1:
+                raise HTTPException(status_code=400, detail="Invalid or expired one-time code")
+            clear_failed_attempts(db, user["username"], "2fa_confirm", client_key)
+    return {"enabled": True, "message": "Email two-factor authentication enabled"}
 
 
 @app.post("/2fa/disable")
-def disable_two_factor(body: PinOnlyRequest, user: Any = Depends(get_current_user)):
-    if not verify_pin(body.pin, user["pin_hash"]):
-        raise HTTPException(status_code=401, detail="Incorrect pin")
+def disable_two_factor(body: PinOnlyRequest, request: Request, user: Any = Depends(get_current_user)):
+    verify_pin_or_raise(user, body.pin, "pin", request)
     with closing(connect()) as db:
         db.execute(
             """UPDATE users SET two_factor_enabled = ?,
                       two_factor_code_hash = NULL,
-                      two_factor_code_expires = NULL WHERE username = ?""",
+                      two_factor_code_expires = NULL,
+                      two_factor_code_purpose = NULL,
+                      two_factor_code_attempts = 0 WHERE username = ?""",
             (False, user["username"]),
         )
     return {"enabled": False, "message": "Two-factor authentication disabled"}
 
 
 @app.post("/change-pin")
-def change_pin(body: ChangePinRequest, user: Any = Depends(get_current_user)):
-    if not verify_pin(body.current_pin, user["pin_hash"]):
-        raise HTTPException(status_code=401, detail="Wrong pin")
+def change_pin(body: ChangePinRequest, request: Request, user: Any = Depends(get_current_user)):
+    verify_pin_or_raise(user, body.current_pin, "pin", request)
     if not body.new_pin.isdigit():
         raise HTTPException(status_code=400, detail="New pin must only contain numbers")
     if any(body.new_pin.count(digit) >= 3 for digit in body.new_pin):
@@ -1008,8 +1381,12 @@ def change_pin(body: ChangePinRequest, user: Any = Depends(get_current_user)):
     if body.new_pin != body.confirm_pin:
         raise HTTPException(status_code=400, detail="New pin must match confirm pin")
     with closing(connect()) as db:
-        db.execute("UPDATE users SET pin_hash = ? WHERE username = ?", (hash_pin(body.new_pin), user["username"]))
-        db.execute("DELETE FROM sessions WHERE username = ?", (user["username"],))
+        try:
+            with db.transaction():
+                db.execute("UPDATE users SET pin_hash = ? WHERE username = ?", (hash_pin(body.new_pin), user["username"]))
+                db.execute("DELETE FROM sessions WHERE username = ?", (user["username"],))
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Unable to update PIN") from exc
     return {"message": "Pin changed successfully. Please log in again."}
 
 
@@ -1064,13 +1441,17 @@ def admin_set_status(username: str, body: StatusRequest, user: Any = Depends(get
     if body.status not in ("active", "pending", "suspended"):
         raise HTTPException(status_code=400, detail="Status must be active, pending or suspended")
     with closing(connect()) as db:
-        result = db.execute("UPDATE users SET account_status = ? WHERE username = ?", (body.status, username))
-        if result.rowcount != 1:
-            raise HTTPException(status_code=404, detail=f"{username} does not exist")
-        if body.status != "active":
-            db.execute("DELETE FROM sessions WHERE username = ?", (username,))
-        add_notification(
-            db, username, "Account status updated",
-            f"Your account is now {body.status}.",
-        )
+        try:
+            with db.transaction():
+                result = db.execute("UPDATE users SET account_status = ? WHERE username = ?", (body.status, username))
+                if result.rowcount != 1:
+                    raise HTTPException(status_code=404, detail=f"{username} does not exist")
+                if body.status != "active":
+                    db.execute("DELETE FROM sessions WHERE username = ?", (username,))
+                add_notification(
+                    db, username, "Account status updated",
+                    f"Your account is now {body.status}.",
+                )
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Unable to update account status") from exc
     return {"message": f"{username} is now {body.status}"}

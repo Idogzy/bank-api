@@ -1,6 +1,14 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => document.querySelectorAll(selector);
-let token = localStorage.getItem("mario_token");
+let token = sessionStorage.getItem("mario_token");
+if (!token) {
+  const legacyToken = localStorage.getItem("mario_token");
+  if (legacyToken) {
+    token = legacyToken;
+    sessionStorage.setItem("mario_token", token);
+  }
+}
+localStorage.removeItem("mario_token");
 let currentUser = null;
 let hiddenBalance = false;
 let transactionPage = 1;
@@ -19,6 +27,13 @@ function toast(message, error = false) {
   setTimeout(() => el.classList.remove("show"), 3200);
 }
 
+function element(tag, className = "", text = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.textContent = text;
+  return node;
+}
+
 async function api(path, options = {}) {
   const headers = {"Content-Type": "application/json", ...(options.headers || {})};
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -28,7 +43,7 @@ async function api(path, options = {}) {
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith("/login")) {
       token = null;
-      localStorage.removeItem("mario_token");
+      sessionStorage.removeItem("mario_token");
       showAuth();
     }
     throw Error(data.detail || "Something went wrong");
@@ -71,20 +86,24 @@ async function loadData() {
 }
 
 function renderTransactions(items, container) {
+  container.replaceChildren();
   if (!items.length) {
-    container.innerHTML = '<div class="empty muted">No transactions yet.</div>';
+    container.append(element("div", "empty muted", "No transactions yet."));
     return;
   }
-  container.innerHTML = items.map((tx) => {
+  items.forEach((tx) => {
     const credit = ["deposit"].includes(tx.type);
     const label = tx.type[0].toUpperCase() + tx.type.slice(1);
-    return `<button class="transaction" data-reference="${tx.reference}">
-      <div class="tx-icon"><i class="icon icon-${credit ? "arrow-down-left" : "arrow-up-right"}"></i></div>
-      <div class="transaction-info"><strong>${label}</strong>
-      <span>${tx.description || "Account activity"} · ${new Date(tx.date).toLocaleString()}</span></div>
-      <span class="tx-amount ${credit ? "credit" : "debit"}">${credit ? "+" : "-"}${money(tx.amount)}</span>
-    </button>`;
-  }).join("");
+    const item = element("button", "transaction");
+    item.dataset.reference = tx.reference;
+    const icon = element("div", "tx-icon");
+    icon.append(element("i", `icon icon-${credit ? "arrow-down-left" : "arrow-up-right"}`));
+    const info = element("div", "transaction-info");
+    info.append(element("strong", "", label));
+    info.append(element("span", "", `${tx.description || "Account activity"} · ${new Date(tx.date).toLocaleString()}`));
+    item.append(icon, info, element("span", `tx-amount ${credit ? "credit" : "debit"}`, `${credit ? "+" : "-"}${money(tx.amount)}`));
+    container.append(item);
+  });
   container.querySelectorAll("[data-reference]").forEach((item) => {
     item.onclick = () => showTransaction(item.dataset.reference);
   });
@@ -119,10 +138,16 @@ async function loadNotifications() {
   $("#notification-dot").classList.toggle("hidden", !data.unread);
   $("#notifications-button").title = data.unread ? `${data.unread} unread notifications` : "Notifications";
   const panel = $("#notifications-panel");
-  panel.innerHTML = data.notifications.length
-    ? data.notifications.map((item) => `<div class="notification-item ${item.is_read ? "" : "unread"}">
-      <strong>${item.title}</strong><span>${item.message}</span></div>`).join("")
-    : '<div class="notification-item"><span>No notifications yet.</span></div>';
+  panel.replaceChildren();
+  if (data.notifications.length) {
+    data.notifications.forEach((notification) => {
+      const item = element("div", `notification-item ${notification.is_read ? "" : "unread"}`);
+      item.append(element("strong", "", notification.title), element("span", "", notification.message));
+      panel.append(item);
+    });
+  } else {
+    panel.append(element("div", "notification-item", "No notifications yet."));
+  }
   $("#notifications-button").onclick = async () => {
     panel.classList.toggle("hidden");
     if (panel.classList.contains("hidden") || !data.unread) return;
@@ -141,14 +166,21 @@ function fillProfile() {
 async function loadBeneficiaries() {
   const data = await api("/beneficiaries");
   const list = $("#beneficiaries-list");
+  list.replaceChildren();
   if (!data.beneficiaries.length) {
-    list.innerHTML = '<p class="muted">No beneficiaries saved yet.</p>';
+    list.append(element("p", "muted", "No beneficiaries saved yet."));
     return;
   }
-  list.innerHTML = data.beneficiaries.map((item) => `
-    <div class="beneficiary-row"><div><strong>${item.nickname}</strong>
-    <span>${item.account_name || "Mario Bank account"} · ${item.account_number}</span></div>
-    <button class="text-button remove-beneficiary" data-id="${item.id}">Remove</button></div>`).join("");
+  data.beneficiaries.forEach((beneficiary) => {
+    const row = element("div", "beneficiary-row");
+    const detail = document.createElement("div");
+    detail.append(element("strong", "", beneficiary.nickname));
+    detail.append(element("span", "", `${beneficiary.account_name || "Mario Bank account"} · ${beneficiary.account_number}`));
+    const remove = element("button", "text-button remove-beneficiary", "Remove");
+    remove.dataset.id = beneficiary.id;
+    row.append(detail, remove);
+    list.append(row);
+  });
   list.querySelectorAll(".remove-beneficiary").forEach((button) => {
     button.onclick = async () => {
       try {
@@ -165,24 +197,48 @@ async function loadTwoFactor() {
   currentUser.two_factor_enabled = data.enabled;
   $("#two-factor-status").textContent = data.enabled ? "Demo 2FA is enabled." : "Demo 2FA is disabled.";
   $("#enable-2fa").classList.toggle("hidden", data.enabled);
+  $("#generate-2fa-code").classList.toggle("hidden", !data.enabled);
   $("#disable-2fa").classList.toggle("hidden", !data.enabled);
 }
 
 function renderAdmin(users, metrics) {
-  $("#admin-metrics").innerHTML = [
+  const metricItems = [
     ["Customers", metrics.total_users], ["Active", metrics.active_users],
     ["Pending", metrics.pending_users], ["Total balance", money(metrics.total_balance)],
     ["Transactions", metrics.transaction_count], ["Volume", money(metrics.transaction_volume)]
-  ].map(([label, value]) => `<article class="stat-card"><span>${label}</span><strong>${value}</strong></article>`).join("");
-  $("#admin-users").innerHTML = '<div class="admin-row header"><span>Customer</span><span>Account</span><span>Status</span><span>Action</span></div>' +
-    users.map((user) => `<div class="admin-row"><span><strong>${user.name}</strong><br><small>@${user.username}</small></span>
-      <span>${user.account_num}</span><span>${user.account_status}</span>
-      <select data-user="${user.username}"><option>active</option><option>pending</option><option>suspended</option></select></div>`).join("");
+  ];
+  const metricsContainer = $("#admin-metrics");
+  metricsContainer.replaceChildren();
+  metricItems.forEach(([label, value]) => {
+    const card = element("article", "stat-card");
+    card.append(element("span", "", label), element("strong", "", value));
+    metricsContainer.append(card);
+  });
+  const usersContainer = $("#admin-users");
+  usersContainer.replaceChildren();
+  const header = element("div", "admin-row header");
+  ["Customer", "Account", "Status", "Action"].forEach((label) => header.append(element("span", "", label)));
+  usersContainer.append(header);
+  users.forEach((user) => {
+    const row = element("div", "admin-row");
+    const customer = document.createElement("span");
+    customer.append(element("strong", "", user.name), document.createElement("br"));
+    customer.append(element("small", "", `@${user.username}`));
+    row.append(customer, element("span", "", user.account_num), element("span", "", user.account_status));
+    const select = document.createElement("select");
+    select.dataset.user = user.username;
+    ["active", "pending", "suspended"].forEach((value) => {
+      const option = element("option", "", value);
+      select.append(option);
+    });
+    select.value = user.account_status;
+    row.append(select);
+    usersContainer.append(row);
+  });
   $$("[data-user]").forEach((select) => {
-    select.value = users.find((user) => user.username === select.dataset.user).account_status;
     select.onchange = async () => {
       try {
-        await api(`/admin/accounts/${select.dataset.user}/status`, {
+        await api(`/admin/accounts/${encodeURIComponent(select.dataset.user)}/status`, {
           method: "POST", body: JSON.stringify({status: select.value})
         });
         toast("Account status updated");
@@ -208,10 +264,15 @@ $("#login-form").onsubmit = async (event) => {
   try {
     const data = await api("/login", {method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(event.target)))});
     token = data.token;
-    localStorage.setItem("mario_token", token);
+    sessionStorage.setItem("mario_token", token);
+    event.target.reset();
     toast("Welcome back");
     await loadUser();
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    event.target.elements.pin.value = "";
+    event.target.elements.otp.value = "";
+    toast(error.message, true);
+  }
 };
 
 $("#register-form").onsubmit = async (event) => {
@@ -263,7 +324,7 @@ $("#pin-form").onsubmit = async (event) => {
   try {
     await api("/change-pin", {method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(event.target)))});
     toast("PIN updated. Please sign in again.");
-    token = null; localStorage.removeItem("mario_token"); showAuth();
+    token = null; sessionStorage.removeItem("mario_token"); showAuth();
   } catch (error) { toast(error.message, true); }
 };
 
@@ -279,15 +340,23 @@ $("#enable-2fa").onclick = async () => {
   try {
     const data = await api("/2fa/enable", {method: "POST"});
     $("#two-factor-confirm").classList.remove("hidden");
-    $("#two-factor-code").value = data.demo_code;
-    toast(`Demo code: ${data.demo_code}`);
+    $("#two-factor-code").value = "";
+    toast(data.message);
+  } catch (error) { toast(error.message, true); }
+};
+
+$("#generate-2fa-code").onclick = async () => {
+  try {
+    const data = await api("/2fa/enable", {method: "POST"});
+    toast(data.message);
   } catch (error) { toast(error.message, true); }
 };
 
 $("#confirm-2fa").onclick = async () => {
   try {
     await api("/2fa/confirm", {method: "POST", body: JSON.stringify({code: $("#two-factor-code").value})});
-    $("#two-factor-confirm").classList.add("hidden"); toast("Demo 2FA enabled"); await loadTwoFactor();
+    $("#two-factor-code").value = "";
+    $("#two-factor-confirm").classList.add("hidden"); toast("Email 2FA enabled"); await loadTwoFactor();
   } catch (error) { toast(error.message, true); }
 };
 
@@ -332,7 +401,7 @@ $("#date").textContent = new Intl.DateTimeFormat("en-US", {
 }).format(new Date());
 $("#logout").onclick = async () => {
   try { await api("/logout", {method: "POST"}); } catch {}
-  token = null; localStorage.removeItem("mario_token"); showAuth(); toast("You have been signed out");
+  token = null; sessionStorage.removeItem("mario_token"); showAuth(); toast("You have been signed out");
 };
 
 if (token) loadUser(); else showAuth();
