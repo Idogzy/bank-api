@@ -5,6 +5,7 @@ import hmac
 import io
 import csv
 import os
+import re
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager, closing, contextmanager
@@ -186,11 +187,10 @@ class Database:
         self.execute("BEGIN IMMEDIATE")
         try:
             yield self
+            self.commit()
         except BaseException:
             self.rollback()
             raise
-        else:
-            self.commit()
 
     def commit(self) -> None:
         self.connection.commit()
@@ -484,49 +484,52 @@ def request_client_key(request: Request) -> str:
     return hashlib.sha256(client_host.encode()).hexdigest()
 
 
-def enforce_attempt_limit(
+def reserve_auth_attempt(
     db: Database, username: str, operation: str, client_key: str
 ) -> None:
-    attempt = db.execute(
-        """SELECT locked_until FROM auth_attempts
-           WHERE username = ? AND operation = ? AND client_key = ?""",
-        (username, operation, client_key),
-    ).fetchone()
-    if attempt and attempt["locked_until"] and attempt["locked_until"] > now():
+    current_time = now()
+    lock_until = (
+        datetime.now(timezone.utc) + timedelta(seconds=AUTH_LOCK_SECONDS)
+    ).isoformat()
+    locked = False
+    with db.transaction():
+        db.execute(
+            """INSERT INTO auth_attempts
+                 (username, operation, client_key, failed_attempts, locked_until)
+               VALUES (?, ?, ?, 0, NULL)
+               ON CONFLICT (username, operation, client_key) DO NOTHING""",
+            (username, operation, client_key),
+        )
+        query = """SELECT failed_attempts, locked_until FROM auth_attempts
+                   WHERE username = ? AND operation = ? AND client_key = ?"""
+        if db.postgres:
+            query += " FOR UPDATE"
+        attempt = db.execute(query, (username, operation, client_key)).fetchone()
+        if attempt["locked_until"] and attempt["locked_until"] > current_time:
+            locked = True
+        else:
+            failed_attempts = attempt["failed_attempts"]
+            if attempt["locked_until"]:
+                failed_attempts = 0
+            if failed_attempts >= AUTH_FAILURE_LIMIT:
+                db.execute(
+                    """UPDATE auth_attempts SET locked_until = ?
+                       WHERE username = ? AND operation = ? AND client_key = ?""",
+                    (lock_until, username, operation, client_key),
+                )
+                locked = True
+            else:
+                db.execute(
+                    """UPDATE auth_attempts
+                       SET failed_attempts = ?, locked_until = NULL
+                       WHERE username = ? AND operation = ? AND client_key = ?""",
+                    (failed_attempts + 1, username, operation, client_key),
+                )
+    if locked:
         raise HTTPException(
             status_code=429,
             detail="Too many failed attempts. Please try again later.",
         )
-
-
-def record_failed_attempt(
-    db: Database, username: str, operation: str, client_key: str
-) -> None:
-    current_time = now()
-    lock_until = (datetime.now(timezone.utc) + timedelta(seconds=AUTH_LOCK_SECONDS)).isoformat()
-    db.execute(
-        """
-        INSERT INTO auth_attempts
-          (username, operation, client_key, failed_attempts, locked_until)
-        VALUES (?, ?, ?, 1, NULL)
-        ON CONFLICT (username, operation, client_key) DO UPDATE SET
-          failed_attempts = CASE
-            WHEN auth_attempts.locked_until IS NOT NULL
-                 AND auth_attempts.locked_until <= ? THEN 1
-            ELSE auth_attempts.failed_attempts + 1
-          END,
-          locked_until = CASE
-            WHEN (CASE
-              WHEN auth_attempts.locked_until IS NOT NULL
-                   AND auth_attempts.locked_until <= ? THEN 1
-              ELSE auth_attempts.failed_attempts + 1
-            END) >= ? THEN ?
-            ELSE NULL
-          END
-        """,
-        (username, operation, client_key, current_time, current_time,
-         AUTH_FAILURE_LIMIT, lock_until),
-    )
 
 
 def clear_failed_attempts(
@@ -543,14 +546,18 @@ def verify_pin_or_raise(
 ) -> None:
     key = request_client_key(request)
     with closing(connect()) as db:
-        enforce_attempt_limit(db, user["username"], operation, key)
+        reserve_auth_attempt(db, user["username"], operation, key)
         if not verify_pin(pin, user["pin_hash"]):
-            record_failed_attempt(db, user["username"], operation, key)
             raise HTTPException(status_code=401, detail="Incorrect pin")
         clear_failed_attempts(db, user["username"], operation, key)
 
 
 def validated_date_range(date_from: str, date_to: str) -> tuple[str, str]:
+    if any(
+        value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
+        for value in (date_from, date_to)
+    ):
+        raise HTTPException(status_code=400, detail="Dates must use YYYY-MM-DD format")
     try:
         parsed_from = date.fromisoformat(date_from) if date_from else None
         parsed_to = date.fromisoformat(date_to) if date_to else None
@@ -672,26 +679,24 @@ def login(body: LoginRequest, request: Request):
     client_key = request_client_key(request)
     attempt_username = body.username.casefold()
     with closing(connect()) as db:
-        enforce_attempt_limit(db, attempt_username, "login", client_key)
+        reserve_auth_attempt(db, attempt_username, "login", client_key)
         user = db.execute("SELECT * FROM users WHERE username = ?", (body.username,)).fetchone()
         if user is None or not verify_pin(body.pin, user["pin_hash"]):
-            record_failed_attempt(db, attempt_username, "login", client_key)
             raise HTTPException(status_code=401, detail="Incorrect username or pin")
-        clear_failed_attempts(db, attempt_username, "login", client_key)
         if user["account_status"] == "pending":
+            clear_failed_attempts(db, attempt_username, "login", client_key)
             raise HTTPException(status_code=403, detail="Your account is still pending, wait for activation")
         if user["account_status"] != "active":
+            clear_failed_attempts(db, attempt_username, "login", client_key)
             raise HTTPException(status_code=403, detail="Your account has been suspended. Please contact customer care")
         code_hash = None
         if user["two_factor_enabled"]:
             if not body.otp or not user["two_factor_code_hash"] or not user["two_factor_code_expires"]:
-                record_failed_attempt(db, attempt_username, "login", client_key)
                 raise HTTPException(status_code=401, detail="Two-factor code required")
             code_hash = hashlib.sha256(body.otp.encode()).hexdigest()
             if user["two_factor_code_expires"] <= now() or not hmac.compare_digest(
                 user["two_factor_code_hash"], code_hash
             ):
-                record_failed_attempt(db, attempt_username, "login", client_key)
                 raise HTTPException(status_code=401, detail="Invalid or expired two-factor code")
         token = secrets.token_urlsafe(32)
         try:
@@ -715,6 +720,7 @@ def login(body: LoginRequest, request: Request):
                         now(),
                     ),
                 )
+                clear_failed_attempts(db, attempt_username, "login", client_key)
         except INTEGRITY_ERRORS as exc:
             raise HTTPException(status_code=409, detail="Unable to create session") from exc
     return {"token": token, "user": profile(user), "expires_in": SESSION_TTL_SECONDS}
@@ -838,6 +844,22 @@ def transfer(body: TransferRequest, request: Request, user: Any = Depends(get_cu
                 ).fetchone()
                 if recipient is None:
                     raise HTTPException(status_code=404, detail="Invalid account. User does not exist")
+                if db.postgres:
+                    locked_users = db.execute(
+                        """SELECT username, account_num, account_status FROM users
+                           WHERE username IN (?, ?) ORDER BY username FOR UPDATE""",
+                        (user["username"], recipient["username"]),
+                    ).fetchall()
+                    recipient = next(
+                        (
+                            account for account in locked_users
+                            if account["account_num"] == body.account_number
+                            and account["account_status"] == "active"
+                        ),
+                        None,
+                    )
+                    if recipient is None:
+                        raise HTTPException(status_code=404, detail="Invalid account. User does not exist")
                 result = db.execute(
                     "UPDATE users SET balance_cents = balance_cents - ? WHERE username = ? AND balance_cents >= ?",
                     (amount_cents, user["username"], amount_cents),
@@ -935,18 +957,19 @@ def csv_response(rows: list[dict[str, Any]], filename: str) -> StreamingResponse
 
 @app.get("/transactions/export")
 def export_transactions(
-    search: str = "",
-    transaction_type: str = "",
-    type: str = "",
-    date_from: str = "",
-    date_to: str = "",
-    start_date: str = "",
-    end_date: str = "",
+    search: str = Query(default="", max_length=200),
+    transaction_type: str = Query(default="", pattern=r"^(|deposit|withdrawal|transfer)$"),
+    type: str = Query(default="", pattern=r"^(|deposit|withdrawal|transfer)$"),
+    date_from: str = Query(default="", max_length=10),
+    date_to: str = Query(default="", max_length=10),
+    start_date: str = Query(default="", max_length=10),
+    end_date: str = Query(default="", max_length=10),
     user: Any = Depends(get_current_user),
 ):
     result = transactions(
         search=search, transaction_type=transaction_type or type,
         date_from=date_from or start_date, date_to=date_to or end_date,
+        type="", start_date="", end_date="",
         page=1, page_size=10000, user=user,
     )
     return csv_response(
@@ -960,14 +983,15 @@ def export_transactions(
 @app.get("/statement")
 @app.get("/statements")
 def account_statement(
-    date_from: str = "",
-    date_to: str = "",
-    start_date: str = "",
-    end_date: str = "",
+    date_from: str = Query(default="", max_length=10),
+    date_to: str = Query(default="", max_length=10),
+    start_date: str = Query(default="", max_length=10),
+    end_date: str = Query(default="", max_length=10),
     user: Any = Depends(get_current_user),
 ):
     result = transactions(
         date_from=date_from or start_date, date_to=date_to or end_date,
+        search="", transaction_type="", type="", start_date="", end_date="",
         page=1, page_size=10000, user=user,
     )
     return csv_response(
@@ -1123,7 +1147,7 @@ def enable_two_factor(user: Any = Depends(get_current_user)):
 def confirm_two_factor(body: TwoFactorCodeRequest, request: Request, user: Any = Depends(get_current_user)):
     client_key = request_client_key(request)
     with closing(connect()) as db:
-        enforce_attempt_limit(db, user["username"], "2fa_confirm", client_key)
+        reserve_auth_attempt(db, user["username"], "2fa_confirm", client_key)
         record = db.execute(
             "SELECT two_factor_code_hash, two_factor_code_expires FROM users WHERE username = ?",
             (user["username"],),
@@ -1131,7 +1155,6 @@ def confirm_two_factor(body: TwoFactorCodeRequest, request: Request, user: Any =
         if (not record["two_factor_code_hash"] or not record["two_factor_code_expires"]
                 or record["two_factor_code_expires"] <= now()
                 or not hmac.compare_digest(record["two_factor_code_hash"], hashlib.sha256(body.code.encode()).hexdigest())):
-            record_failed_attempt(db, user["username"], "2fa_confirm", client_key)
             raise HTTPException(status_code=400, detail="Invalid or expired demo code")
         with db.transaction():
             result = db.execute(
@@ -1143,7 +1166,6 @@ def confirm_two_factor(body: TwoFactorCodeRequest, request: Request, user: Any =
                 (True, user["username"], record["two_factor_code_hash"], now()),
             )
             if result.rowcount != 1:
-                record_failed_attempt(db, user["username"], "2fa_confirm", client_key)
                 raise HTTPException(status_code=400, detail="Invalid or expired demo code")
             clear_failed_attempts(db, user["username"], "2fa_confirm", client_key)
     return {"enabled": True, "message": "Demo two-factor authentication enabled"}
@@ -1174,8 +1196,12 @@ def change_pin(body: ChangePinRequest, request: Request, user: Any = Depends(get
     if body.new_pin != body.confirm_pin:
         raise HTTPException(status_code=400, detail="New pin must match confirm pin")
     with closing(connect()) as db:
-        db.execute("UPDATE users SET pin_hash = ? WHERE username = ?", (hash_pin(body.new_pin), user["username"]))
-        db.execute("DELETE FROM sessions WHERE username = ?", (user["username"],))
+        try:
+            with db.transaction():
+                db.execute("UPDATE users SET pin_hash = ? WHERE username = ?", (hash_pin(body.new_pin), user["username"]))
+                db.execute("DELETE FROM sessions WHERE username = ?", (user["username"],))
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Unable to update PIN") from exc
     return {"message": "Pin changed successfully. Please log in again."}
 
 
@@ -1230,13 +1256,17 @@ def admin_set_status(username: str, body: StatusRequest, user: Any = Depends(get
     if body.status not in ("active", "pending", "suspended"):
         raise HTTPException(status_code=400, detail="Status must be active, pending or suspended")
     with closing(connect()) as db:
-        result = db.execute("UPDATE users SET account_status = ? WHERE username = ?", (body.status, username))
-        if result.rowcount != 1:
-            raise HTTPException(status_code=404, detail=f"{username} does not exist")
-        if body.status != "active":
-            db.execute("DELETE FROM sessions WHERE username = ?", (username,))
-        add_notification(
-            db, username, "Account status updated",
-            f"Your account is now {body.status}.",
-        )
+        try:
+            with db.transaction():
+                result = db.execute("UPDATE users SET account_status = ? WHERE username = ?", (body.status, username))
+                if result.rowcount != 1:
+                    raise HTTPException(status_code=404, detail=f"{username} does not exist")
+                if body.status != "active":
+                    db.execute("DELETE FROM sessions WHERE username = ?", (username,))
+                add_notification(
+                    db, username, "Account status updated",
+                    f"Your account is now {body.status}.",
+                )
+        except INTEGRITY_ERRORS as exc:
+            raise HTTPException(status_code=409, detail="Unable to update account status") from exc
     return {"message": f"{username} is now {body.status}"}

@@ -1,3 +1,4 @@
+import os
 from contextlib import closing
 
 import pytest
@@ -14,6 +15,20 @@ def client(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOTSTRAP_ADMIN_PIN", raising=False)
     monkeypatch.setattr(bank, "DATABASE_URL", "")
     monkeypatch.setattr(bank, "DB_FILE", tmp_path / "test.sqlite")
+    with TestClient(bank.app) as test_client:
+        yield test_client
+
+
+@pytest.fixture
+def postgres_client(monkeypatch):
+    database_url = os.getenv("TEST_POSTGRES_URL")
+    if not database_url:
+        pytest.skip("TEST_POSTGRES_URL is not configured")
+    monkeypatch.setattr(bank, "DATABASE_URL", database_url)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.delenv("BOOTSTRAP_ADMIN_USERNAME", raising=False)
+    monkeypatch.delenv("BOOTSTRAP_ADMIN_NAME", raising=False)
+    monkeypatch.delenv("BOOTSTRAP_ADMIN_PIN", raising=False)
     with TestClient(bank.app) as test_client:
         yield test_client
 

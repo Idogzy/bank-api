@@ -1,4 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import sqlite3
+from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -44,6 +48,23 @@ def test_login_rate_limit(client):
         assert client.post(
             "/login", json={"username": "alice", "pin": "9999"}
         ).status_code == 401
+    assert client.post(
+        "/login", json={"username": "alice", "pin": "1234"}
+    ).status_code == 429
+
+
+def test_login_rate_limit_reserves_slots_before_concurrent_verification(client):
+    create_user("alice")
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        responses = list(executor.map(
+            lambda _: client.post(
+                "/login", json={"username": "alice", "pin": "9999"}
+            ),
+            range(10),
+        ))
+
+    assert sum(response.status_code == 401 for response in responses) == bank.AUTH_FAILURE_LIMIT
+    assert sum(response.status_code == 429 for response in responses) == 10 - bank.AUTH_FAILURE_LIMIT
     assert client.post(
         "/login", json={"username": "alice", "pin": "1234"}
     ).status_code == 429
@@ -113,6 +134,52 @@ def test_deposit_withdraw_transfer_and_complete_rollback(client):
     assert len(client.get("/notifications", headers=alice).json()["notifications"]) == 3
 
 
+def test_transaction_rolls_back_when_commit_fails():
+    connection = sqlite3.connect(":memory:", isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("CREATE TABLE parents (id INTEGER PRIMARY KEY)")
+    connection.execute(
+        """CREATE TABLE children (
+             parent_id INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+           )"""
+    )
+    db = bank.Database(connection)
+    try:
+        with pytest.raises(sqlite3.IntegrityError):
+            with db.transaction():
+                db.execute("INSERT INTO children (parent_id) VALUES (?)", (99,))
+
+        assert db.execute("SELECT COUNT(*) AS count FROM children").fetchone()["count"] == 0
+        db.execute("INSERT INTO parents (id) VALUES (?)", (99,))
+    finally:
+        db.close()
+
+
+def test_profile_rendering_uses_safe_text_nodes(client):
+    source = (Path(bank.BASE_DIR) / "frontend" / "app.js").read_text()
+
+    assert ".innerHTML" not in source
+    assert ".outerHTML" not in source
+    assert "insertAdjacentHTML" not in source
+    assert "node.textContent = text" in source
+    assert client.get("/app").status_code == 200
+
+
+def test_legacy_endpoint_aliases_and_health_endpoints_remain_available(client):
+    create_user("alice")
+    headers = login(client)
+
+    assert client.get("/").status_code == 200
+    assert client.get("/health/live").status_code == 200
+    assert client.get("/health/ready").status_code == 200
+    assert client.get("/app").status_code == 200
+    assert client.get("/profile", headers=headers).status_code == 200
+    assert client.get("/account-statement", headers=headers).status_code == 200
+    assert client.get("/statement", headers=headers).status_code == 200
+    assert client.get("/statements", headers=headers).status_code == 200
+
+
 def test_pin_guessing_and_pin_change_revoke_sessions(client):
     create_user("alice", balance_cents=10_000)
     headers = login(client)
@@ -136,6 +203,27 @@ def test_pin_guessing_and_pin_change_revoke_sessions(client):
     assert changed.status_code == 200
     assert client.get("/me", headers=carol_headers).status_code == 401
     assert client.post("/login", json={"username": "carol", "pin": "5678"}).status_code == 200
+
+
+def test_pin_change_rolls_back_if_session_revocation_fails(client):
+    create_user("alice")
+    headers = login(client)
+    with closing(bank.connect()) as db:
+        db.execute(
+            """CREATE TRIGGER fail_session_revocation BEFORE DELETE ON sessions
+               BEGIN SELECT RAISE(ABORT, 'forced session deletion failure'); END"""
+        )
+
+    response = client.post(
+        "/change-pin",
+        headers=headers,
+        json={"current_pin": "1234", "new_pin": "5678", "confirm_pin": "5678"},
+    )
+
+    assert response.status_code == 409
+    assert client.get("/me", headers=headers).status_code == 200
+    assert client.post("/login", json={"username": "alice", "pin": "1234"}).status_code == 200
+    assert client.post("/login", json={"username": "alice", "pin": "5678"}).status_code == 401
 
 
 def test_ownership_admin_beneficiaries_notifications_and_history(client):
@@ -180,6 +268,30 @@ def test_ownership_admin_beneficiaries_notifications_and_history(client):
         "/admin/accounts/bob/status", headers=admin, json={"status": "suspended"}
     ).status_code == 200
     assert client.post("/login", json={"username": "bob", "pin": "1234"}).status_code == 403
+    assert client.post(
+        "/admin/accounts/bob/status", headers=admin, json={"status": "invalid"}
+    ).status_code == 400
+
+
+def test_admin_status_change_rolls_back_if_notification_fails(client):
+    create_user("alice")
+    create_user("admin", role="admin")
+    admin = login(client, "admin")
+    with closing(bank.connect()) as db:
+        db.execute(
+            """CREATE TRIGGER fail_status_notification BEFORE INSERT ON notifications
+               WHEN NEW.username = 'alice'
+               BEGIN SELECT RAISE(ABORT, 'forced notification failure'); END"""
+        )
+
+    response = client.post(
+        "/admin/accounts/alice/status",
+        headers=admin,
+        json={"status": "suspended"},
+    )
+
+    assert response.status_code == 409
+    assert client.post("/login", json={"username": "alice", "pin": "1234"}).status_code == 200
 
 
 def test_validation_profile_and_transaction_filters(client):
@@ -206,6 +318,15 @@ def test_validation_profile_and_transaction_filters(client):
     assert client.get(
         "/transactions?date_from=2026-02-02&date_to=2026-02-01", headers=headers
     ).status_code == 400
+    assert client.get(
+        "/transactions?date_from=20260201", headers=headers
+    ).status_code == 400
+    assert client.get(
+        "/statement?date_from=not-a-date", headers=headers
+    ).status_code == 400
+    assert client.get(
+        "/statement?date_from=2026-01-01-extra", headers=headers
+    ).status_code == 422
 
     assert client.patch(
         "/me", headers=headers,
@@ -250,3 +371,154 @@ def test_two_factor_challenges_expire_and_are_single_use(client):
     assert client.post(
         "/login", json={"username": "alice", "pin": "1234", "otp": login_code}
     ).status_code == 401
+
+
+def test_two_factor_challenge_cannot_be_consumed_by_two_concurrent_logins(client):
+    create_user("alice")
+    headers = login(client)
+    enrollment_code = client.post("/2fa/enable", headers=headers).json()["demo_code"]
+    assert client.post(
+        "/2fa/confirm", headers=headers, json={"code": enrollment_code}
+    ).status_code == 200
+    login_code = client.post("/2fa/enable", headers=headers).json()["demo_code"]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(
+            lambda _: client.post(
+                "/login",
+                json={"username": "alice", "pin": "1234", "otp": login_code},
+            ),
+            range(2),
+        ))
+
+    assert sorted(response.status_code for response in responses) == [200, 401]
+
+
+def test_concurrent_withdrawals_cannot_overdraw_account(client):
+    create_user("alice", balance_cents=1_000)
+    headers = login(client)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(
+            lambda _: client.post(
+                "/withdraw",
+                headers=headers,
+                json={"amount": "8.00", "pin": "1234"},
+            ),
+            range(2),
+        ))
+
+    assert sorted(response.status_code for response in responses) == [200, 400]
+    assert client.get("/balance", headers=headers).json()["balance"] == 2.0
+    assert client.get("/transactions", headers=headers).json()["total"] == 1
+
+
+def test_concurrent_opposite_direction_transfers_are_safe(client):
+    create_user("alice", balance_cents=10_000)
+    create_user("bob", balance_cents=10_000)
+    alice = login(client)
+    bob = login(client, "bob")
+    requests = [
+        (alice, "7000000003"),
+        (bob, "7000000001"),
+    ]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(
+            lambda args: client.post(
+                "/transfer",
+                headers=args[0],
+                json={
+                    "amount": "1.00",
+                    "pin": "1234",
+                    "account_number": args[1],
+                },
+            ),
+            requests,
+        ))
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert client.get("/balance", headers=alice).json()["balance"] == 100.0
+    assert client.get("/balance", headers=bob).json()["balance"] == 100.0
+
+
+def test_export_rejects_invalid_filters(client):
+    create_user("alice")
+    headers = login(client)
+    assert client.get("/transactions/export", headers=headers).status_code == 200
+    assert client.get(
+        "/transactions/export?transaction_type=unknown", headers=headers
+    ).status_code == 422
+    assert client.get(
+        "/transactions/export?date_from=2026-01-01-extra", headers=headers
+    ).status_code == 422
+
+
+def test_postgres_startup_transactions_and_concurrent_balance_safety(postgres_client):
+    username = f"pg{uuid4().hex[:16]}"
+    account_suffix = uuid4().int % 1_000_000_000
+    with closing(bank.connect()) as db:
+        db.execute(
+            """
+            INSERT INTO users
+              (username, name, account_num, pin_hash, account_status,
+               balance_cents, created_at)
+            VALUES (?, ?, ?, ?, 'active', 1000, ?)
+            """,
+            (
+                username,
+                "Postgres Customer",
+                f"7{account_suffix:09d}",
+                bank.hash_pin("1234"),
+                bank.now(),
+            ),
+        )
+    headers = login(postgres_client, username)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(
+            lambda _: postgres_client.post(
+                "/withdraw",
+                headers=headers,
+                json={"amount": "8.00", "pin": "1234"},
+            ),
+            range(2),
+        ))
+
+    assert sorted(response.status_code for response in responses) == [200, 400]
+    assert postgres_client.get("/balance", headers=headers).json()["balance"] == 2.0
+    assert postgres_client.get("/health/ready").json()["database"] == "ok"
+
+    peer_username = f"peer{uuid4().hex[:16]}"
+    peer_account = f"7{(account_suffix + 1) % 1_000_000_000:09d}"
+    with closing(bank.connect()) as db:
+        db.execute(
+            """
+            INSERT INTO users
+              (username, name, account_num, pin_hash, account_status,
+               balance_cents, created_at)
+            VALUES (?, ?, ?, ?, 'active', 10000, ?)
+            """,
+            (
+                peer_username,
+                "Postgres Peer",
+                peer_account,
+                bank.hash_pin("1234"),
+                bank.now(),
+            ),
+        )
+    peer_headers = login(postgres_client, peer_username)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        transfers = list(executor.map(
+            lambda args: postgres_client.post(
+                "/transfer",
+                headers=args[0],
+                json={"amount": "1.00", "pin": "1234", "account_number": args[1]},
+            ),
+            [(headers, peer_account), (peer_headers, f"7{account_suffix:09d}")],
+        ))
+
+    assert [response.status_code for response in transfers] == [200, 200]
+    assert postgres_client.get("/balance", headers=headers).json()["balance"] == 2.0
+    assert postgres_client.get("/balance", headers=peer_headers).json()["balance"] == 100.0
